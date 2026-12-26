@@ -17,7 +17,7 @@ from statistics import median
 
 from . import feeds, report
 from .engine import Engine
-from .market import VENUES, Mark, Quote, Trade
+from .market import VENUES, Mark, OptionTrade, Quote, Trade
 from .options import parse_symbol
 from .settings import Settings
 
@@ -105,6 +105,9 @@ class Run:
         now = time.time()
         for e in ev:
             self.engine.on(e)
+        for c in cs:
+            if mine := self.engine.chain.get(c.symbol):
+                mine.tick = c.tick
         far = sorted({(c.expiry, c.symbol.split("-")[-1]) for c in cs if c.expiry - now > self.cfg.min_hours_left * 3600})
         held = {p.symbol.split("-")[-1] for p in self.engine.desk.live}
         new = [x for _, x in far][: self.cfg.expiries]
@@ -117,6 +120,7 @@ class Run:
         jobs = [asyncio.create_task(feeds.listen("delta", self.socket, [], feeds.delta, None, self.on, self.status, again, lambda: feeds.delta_hello(self.expiries)))]
         jobs += [asyncio.create_task(feeds.listen(n, u, h, p, ping, self.on, self.status)) for n, (u, h, p, ping) in self.trades.items()]
         jobs.append(asyncio.create_task(feeds.poll_trades(self.listed, self.status, self.rest)))
+        jobs.append(asyncio.create_task(feeds.poll_option_trades(lambda: en.desk.waiting, en.on, self.status, self.rest)))
         web = None
         if port:
             from .web import serve
@@ -189,7 +193,7 @@ class Run:
         for p in [p for p in en.desk.live if p.entry_ts]:
             c, m = parse_symbol(p.symbol), feeds.price_at(f"MARK:{p.symbol}", now, self.rest)
             if m:
-                half = max(q.buy - q.buy_mid for q in en.desk.live if q.entry_ts and q.symbol == p.symbol)      # the gap that stood when it was bought
+                half = max((q.ask0 or q.buy) - (q.mid0 or q.buy_mid) for q in en.desk.live if q.entry_ts and q.symbol == p.symbol)      # the gap that stood when it was bought
                 c.bid, c.ask, c.bid_size, c.ask_size, c.ts = max(m - half, 0.0), m + half, 1e9, 1e9, now
                 en.chain[p.symbol] = c
                 p.note = "; ".join(x for x in (p.note, "closed at the price Delta recorded") if x)
@@ -299,23 +303,25 @@ async def _raw(seconds: float) -> int:
 async def _check(seconds: float) -> int:
     got: dict[str, list] = {}
     st = feeds.Status()
-    cs, _ = feeds.chain()
-    now = time.time()
+    cs, ev = feeds.chain()
+    now, spot = time.time(), next((e.spot for e in ev if isinstance(e, Mark) and e.spot), 0.0)
+    near = {c.symbol for c in sorted((c for c in cs if c.expiry > now + 3600), key=lambda c: (c.expiry, abs(c.strike - spot)))[:6]}
     exps = sorted({(c.expiry, c.symbol.split("-")[-1]) for c in cs if c.expiry > now})
     print(f"Option chain: {len(cs)} contracts, {len(exps)} expiries, nearest {report.ist(exps[0][0])}")
 
     def keep(e) -> None:
-        k = f"{e.venue} trades" if isinstance(e, Trade) else "delta quotes" if isinstance(e, Quote) else "delta marks"
+        k = f"{e.venue} trades" if isinstance(e, Trade) else "option trades" if isinstance(e, OptionTrade) else "delta quotes" if isinstance(e, Quote) else "delta marks"
         got.setdefault(k, []).append(e)
 
     jobs = [feeds.listen("delta", feeds.SOCKET, [], feeds.delta, None, keep, st, None, lambda: feeds.delta_hello([x for _, x in exps[:2]]))]
-    jobs += [feeds.listen(n, u, h, p, g, keep, st) for n, (u, h, p, g) in feeds.TRADES.items()] + [feeds.poll_trades(keep, st)]
+    jobs += [feeds.listen(n, u, h, p, g, keep, st) for n, (u, h, p, g) in feeds.TRADES.items()] + [feeds.poll_trades(keep, st), feeds.poll_option_trades(lambda: near, keep, st)]
     ts = [asyncio.create_task(j) for j in jobs]
     await asyncio.sleep(seconds)
     for t in ts:
         t.cancel()
     await asyncio.gather(*ts, return_exceptions=True)
-    for k in ["delta quotes", "delta marks"] + [f"{v} trades" for v in VENUES]:
+    print(f"Price steps of the options: {sorted({c.tick for c in cs})}")
+    for k in ["delta quotes", "delta marks", "option trades"] + [f"{v} trades" for v in VENUES]:
         x = got.get(k, [])
         print(f"{k:18s} {len(x):6d}  {x[-1] if x else st.state.get(k.split()[0], 'nothing received')}")
     need = got.get("delta quotes") and any(isinstance(e, Quote) and e.symbol == feeds.PERP for e in got["delta quotes"]) and any(e.symbol != feeds.PERP for e in got["delta quotes"])

@@ -10,9 +10,10 @@ from statistics import NormalDist
 
 import numpy as np
 
+from .desk import TURNED
 from .engine import Engine
 from .market import VENUES
-
+from .options import LOT
 from .setups import SETUPS
 
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -61,6 +62,33 @@ def _link(x: np.ndarray, y: np.ndarray) -> dict | None:
     return dict(n=len(x), correlation=r, t=z, strong=int(len(moved)), strong_right=int((moved > 0).sum()))
 
 
+def _changes(en: Engine) -> dict:
+    """What the three rules added on 26 December did, each against the old way that was followed beside it."""
+    d, inr = en.desk, en.cfg.inr_per_usd
+    live = [p for p in d.positions if p.mode == "live" and p.placed]
+    waited = [p for p in live if p.limit < p.ask0]
+    filled = [p for p in waited if p.entry_ts]
+    held = {p.of: p for p in d.done if p.mode == "held"}
+    early = [p for p in d.results("live") if p.reason == TURNED and p.id in held]
+    return dict(orders=len(live), waited=len(waited), filled=len(filled), not_filled=sum(bool(p.exit_ts) and not p.entry_ts for p in waited),
+                seconds=float(np.mean([p.entry_ts - p.placed for p in filled])) if filled else None, saved=sum((p.ask0 - p.limit) * p.lots * LOT * inr for p in filled),
+                missed=_group(d.results("missed")), skipped=_group(d.results("skipped")), early=_group(early), held=_group([held[p.id] for p in early]))
+
+
+def _said(c: dict) -> list[str]:
+    n = lambda k, w: f"{k} {w}{'s' * (k != 1)}"  # noqa: E731
+    out = []
+    if c["waited"]:
+        m = c["missed"]
+        out.append(f"Waiting orders: {c['filled']} of {c['waited']} filled, {rs(c['saved'], False)} below the asking price in all. " +
+                   (f"The {n(m['trades'], 'order')} that did not fill would have made {rs(m['net'])} at the asking price." if m["trades"] else "None was missed."))
+    if c["skipped"]["trades"]:
+        out.append(f"Skipped for their costs: {n(c['skipped']['trades'], 'trade')}, which would have made {rs(c['skipped']['net'])}.")
+    if c["early"]["trades"]:
+        out.append(f"Closed early because the orders turned round: {n(c['early']['trades'], 'trade')} for {rs(c['early']['net'])}. Held on, they would have made {rs(c['held']['net'])}.")
+    return out
+
+
 def summary(en: Engine, hours: float, began: float, ended: float) -> dict:
     d = en.desk
     live, closed, account = d.results("live"), d.results("closed"), [p for p in d.done if p.counts and p.entry_ts]
@@ -69,7 +97,7 @@ def summary(en: Engine, hours: float, began: float, ended: float) -> dict:
     out = dict(planned_hours=hours, began=began, ended=ended, prices_from=en.first, prices_to=en.last, covered=max(0.0, (en.last - en.first - lost) / (hours * 3600)) if en.first else 0.0,
                gaps=len(en.gaps), gap_seconds=lost, capital=en.cfg.capital, cash=d.cash, account=_group(account), live=_group(live), closed=_group(closed),
                setups={k: dict(live=_group(d.results("live", k)), closed=_group(d.results("closed", k)), benched=d.benched(k)) for k in SETUPS},
-               still_there=dict(checked=sum(p.agreed is not None for p in live), yes=sum(bool(p.agreed) for p in live)), not_filled=sum(not p.entry_ts for p in d.done), skipped=d.skipped,
+               still_there=dict(checked=sum(p.agreed is not None for p in live), yes=sum(bool(p.agreed) for p in live)), not_filled=sum(not p.entry_ts for p in d.done if p.mode == "live"), skipped=d.skipped, changes=_changes(en),
                odds=en.odds.score() | dict(table=en.odds.table()), start=dict(checks=en.start_odds.checks, right=en.start_odds.right), forecast=en.vol.quality,
                venues={VENUES[k]: dict(trades=f.trades, bought=f.bought, sold=f.sold) for k, f in en.board.flows.items()},
                reasons={r: dict(trades=len(x), net=sum(p.net for p in x)) for r in sorted({p.reason for p in live}) if (x := [p for p in live if p.reason == r])},
@@ -220,13 +248,15 @@ def page(en: Engine, s: dict, demo: bool = False) -> str:
 <p class=dim>Same rules, same options, same risk of {rs(en.cfg.risk_per_trade, False)} a trade. Live acts every second on the candle still forming. Finished waits for the 5-minute close.</p>
 <h2>Bitcoin and the live trades</h2><section>{_price_chart(en)}</section>
 <h2>Each setup</h2><section>{setups}</section>
+<h2>Did the three changes help?</h2><section>{f"<ul>{''.join(f'<li>{_h(x)}</li>' for x in _said(s['changes']))}</ul>" if _said(s['changes']) else '<p class=dim>Nothing to compare yet.</p>'}</section>
+<p class=dim>The old way was followed on paper beside each change and is not part of the account. One session is not enough to choose by.</p>
 <h2>Does price follow the orders?</h2><section>{_orders(s)}</section>
 <p class=dim>Orders and price in the same minute always move together. Only the next minutes can be traded.</p>
 <h2>Live odds</h2><section>{odds}</section><p>{o['checks']} checks finished: the side the odds favoured came first in {o['right']} of {o['with_view']}{f", when they claimed {pc(o['said'], 1)} on average" if o['said'] else ''}. {o['sideways']} more went nowhere in 25 minutes.</p>
 <h2>Movement</h2><p>{f"Bitcoin moved between ${mv['low']:,.0f} and ${mv['high']:,.0f}. On a yearly scale it moved {pc(mv['real'], 1)}; the forecast said {pc(mv['forecast'], 1)}, and near-the-money options charged for {pc(mv['paid'], 1)}." if mv else 'Not enough data.'}</p>
 <h2>All live trades</h2><section>{trades}</section>
 <h2>Exchanges watched</h2><section>{flows}</section>
-<p class=dim>Bought at the asking price and sold at the bid, one second after each decision, with {pc(en.cfg.fee_rate, 2)} fee each way, capped at {pc(en.cfg.fee_cap, 1)} of the option price, and {pc(en.cfg.gst)} GST. Dollars become rupees at {en.cfg.inr_per_usd:g}. One session cannot prove a system. This is not financial advice.</p></main></html>"""
+<p class=dim>{f'Bought with an order that waits up to {en.cfg.wait:g} seconds between bid and ask' if en.cfg.wait > 0 else 'Bought at the asking price'} and sold at the bid, from one second after each decision, with {pc(en.cfg.fee_rate, 2)} fee each way, capped at {pc(en.cfg.fee_cap, 1)} of the option price, and {pc(en.cfg.gst)} GST. Dollars become rupees at {en.cfg.inr_per_usd:g}. One session cannot prove a system. This is not financial advice.</p></main></html>"""
 
 
 def write(en: Engine, folder: Path, hours: float, began: float, ended: float, demo: bool = False) -> dict:
@@ -250,6 +280,8 @@ def markdown(s: dict, over: bool) -> str:
     if done:
         lines += ["", "## Live trades", "", "| Bought | Sold | Setup | Option | Closed by | Result |", "|---|---|---|---|---|---:|"]
         lines += [f"| {ist(t['entry_ts'], '%H:%M')} | {ist(t['exit_ts'], '%H:%M')} | {SETUPS[t['setup']]} | {t['symbol']} | {t['reason']} | {rs(t['net'])} |" for t in sorted(done, key=lambda t: -t["entry_ts"])]
+    if c := _said(s["changes"]):
+        lines += ["", "## Did the three changes help?", ""] + [f"- {x}" for x in c]
     return "\n".join([*lines, "", "`report.html` has the charts: download it and open it in a browser. One session cannot prove a system.", ""])
 
 

@@ -39,7 +39,8 @@ It uses about 12 hours of the account's included GitHub time. It is meant for si
 3. Works out the order push: dollars bought in a hurry minus dollars sold in a hurry, against the usual trade.
 4. Works out the live odds of the next move from eight pieces of evidence. The weights start from 45 days of history and change with every live result.
 5. Asks four setups: day trend, order flow, large orders, and failed breakout.
-6. For a signal, prices the options, takes the one with the best average result for its risk, and buys it on paper one second later.
+6. For a signal, prices the options and takes the one with the best average result for its risk. A trade whose costs are too large for its target is skipped.
+7. One second later, puts a paper order between bid and ask and waits up to 60 seconds. It counts as bought only if the asking price comes down to it or sellers really trade at that price. If not, there is no trade.
 
 The same rules also run on finished 5-minute candles, without touching the account, so that the report can compare the two.
 
@@ -47,7 +48,9 @@ The same rules also run on finished 5-minute candles, without touching the accou
 
 | | |
 |---|---|
-| Buys at / sells at | the live asking price / the live bid |
+| Buys at | an order between bid and ask that waits up to 60 seconds |
+| Sells at | the live bid |
+| Costs | at most 20% of the setup's own target, there and back; otherwise no trade |
 | Fee | 0.03% of the Bitcoin value each way, at most 3.5% of the option price, plus 18% GST |
 | Rupees per dollar | 85, Delta India's fixed rate |
 | Risk per trade | ₹500 |
@@ -56,9 +59,17 @@ The same rules also run on finished 5-minute candles, without touching the accou
 
 Change them in `config/settings.toml`.
 
+## Is a new rule better than the old one?
+
+Three things are followed on paper beside the account, and the report compares them:
+
+- orders that did not fill, as if they had paid the asking price
+- trades skipped for their costs, as if they had been taken
+- order-flow trades closed early because the orders turned round, as if they had been kept
+
 ## What one session can and cannot show
 
-Twelve hours give a few dozen trades. That is enough to see whether everything works live, what the costs are, and whether live candles did better than finished ones that day. It is not enough to prove a win rate. On made-up prices with nothing to find, the four rehearsals lost between ₹476 and ₹3,858, mostly to costs.
+Twelve hours give a few dozen trades. That is enough to see whether everything works live, what the costs are, and whether live candles did better than finished ones that day. It is not enough to prove a win rate. On made-up prices with nothing to find, four rehearsals with the first rules lost between ₹476 and ₹3,858, mostly to costs.
 
 This is a test system, not financial advice.
 

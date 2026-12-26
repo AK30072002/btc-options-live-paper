@@ -19,6 +19,15 @@ class Trade:
 
 
 @dataclass(frozen=True, slots=True)
+class OptionTrade:
+    symbol: str
+    ts: float
+    price: float
+    size: float        # contracts
+    side: int          # -1 the seller was in a hurry, so the best waiting buyer was hit
+
+
+@dataclass(frozen=True, slots=True)
 class Quote:
     symbol: str
     ts: float

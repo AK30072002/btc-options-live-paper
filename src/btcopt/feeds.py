@@ -12,7 +12,7 @@ from datetime import datetime
 import numpy as np
 
 from .forecast import History
-from .market import Mark, Quote, Trade
+from .market import Mark, OptionTrade, Quote, Trade
 from .options import LOT, Contract, parse_symbol
 
 log = logging.getLogger("btcopt")
@@ -138,6 +138,7 @@ def chain(rest: str = REST) -> tuple[list[Contract], list[Event]]:
     for r in rows:
         c = parse_symbol(r["symbol"])
         if c:
+            c.tick = _f(r.get("tick_size")) or c.tick
             out.append(c)
             ev += _old_ticker(r, time.time(), _f(r.get("spot_price")))
     return out, ev
@@ -258,6 +259,25 @@ async def poll_trades(out: Callable[[Event], None], st: Status, rest: str = REST
             st.state["delta trades"] = f"trying again: {str(x)[:80]}"
             log.warning("delta trades: %s", x)
             await asyncio.sleep(5)
+
+
+async def poll_option_trades(symbols: Callable[[], set[str]], out: Callable[[Event], None], st: Status, rest: str = REST, every: float = 1.5) -> None:
+    """The latest trades of the options that an order of ours is waiting on."""
+    seen: dict[str, list[tuple]] = {}
+    while True:
+        want = symbols()
+        seen = {s: v for s, v in seen.items() if s in want}
+        for s in sorted(want):
+            try:
+                rows = (await asyncio.to_thread(get, f"{rest}/v2/trades/{s}", 1))["result"] or []
+                new = [(r["timestamp"], r["price"], r["size"], r["buyer_role"]) for r in rows]
+                for t, p, n, role in reversed(unseen(seen.get(s, []), new)):
+                    out(OptionTrade(s, _when(t), _f(p), _f(n), 1 if role == "taker" else -1))
+                seen[s], st.state["option trades"] = new or seen.get(s, []), "connected"
+            except (ConnectionError, KeyError, TypeError, ValueError) as x:
+                st.state["option trades"] = f"trying again: {str(x)[:80]}"
+                log.warning("option trades: %s", x)
+        await asyncio.sleep(every)
 
 
 def _safely(parse: Callable, raw, name: str) -> list[Event]:

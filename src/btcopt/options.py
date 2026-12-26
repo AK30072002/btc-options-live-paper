@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import lru_cache
-from math import ceil, erf, log, pi, sqrt
+from math import ceil, erf, floor, log, pi, sqrt
 
 import numpy as np
 
@@ -28,6 +28,7 @@ class Contract:
     ts: float = 0.0       # time of the last quote
     iv: float | None = None
     oi: float = 0.0
+    tick: float = 0.1     # smallest price step
 
     @property
     def mid(self) -> float:
@@ -156,6 +157,16 @@ def push_from(p_up: float, barrier: float) -> float:
     return log(p / (1 - p)) / barrier
 
 
+DEAR = "the costs are too large for this target"
+
+
+def wait_price(c: Contract) -> float:
+    """Where a waiting buy order goes: the middle of the gap, and at least one step above the best bid, so that a seller meets it first."""
+    if c.ask - c.bid < 1.5 * c.tick:
+        return c.ask                      # no room in between
+    return round(max(floor(c.mid / c.tick + 1e-6) * c.tick, c.bid + c.tick), 6)
+
+
 @dataclass(frozen=True, slots=True)
 class Value:
     contract: Contract
@@ -167,20 +178,20 @@ class Value:
     delta: float
 
 
-def worth(c: Contract, spot: float, side: int, e: Endings, now: float, fees: tuple[float, float, float]) -> Value | None:
+def worth(c: Contract, spot: float, side: int, e: Endings, now: float, fees: tuple[float, float, float], buy: float | None = None) -> Value | None:
     left = c.expiry - now
     iv = implied(c.mid, spot, c.strike, left / YEAR, c.call)
     if iv is None:
         return None
-    half = (c.ask - c.bid) / 2
+    half, buy = (c.ask - c.bid) / 2, buy or c.ask
     s = spot + side * e.move
     out = np.maximum(0.0, prices(s, c.strike, (c.expiry - e.time) / YEAR, iv, c.call) - half)
-    buy_fee = fee(spot, c.ask, *fees)
-    pay = (out - c.ask) * LOT - buy_fee - fee(s, out, *fees)
+    buy_fee = fee(spot, buy, *fees)
+    pay = (out - buy) * LOT - buy_fee - fee(s, out, *fees)
     stop = float(e.move[e.kind == 0][0])
     at = max(0.0, price(spot + side * stop, c.strike, left / YEAR, iv, c.call) - half)
-    loss = (c.ask - at) * LOT + buy_fee + fee(spot, at, *fees)
-    return Value(c, float(np.dot(e.chance, pay)), float(e.chance[pay > 0].sum()), float(loss), float(2 * half * LOT + buy_fee + fee(spot, c.bid, *fees)), iv,
+    loss = (buy - at) * LOT + buy_fee + fee(spot, at, *fees)
+    return Value(c, float(np.dot(e.chance, pay)), float(e.chance[pay > 0].sum()), float(loss), float((buy - c.mid + half) * LOT + buy_fee + fee(spot, c.bid, *fees)), iv,
                  delta(spot, c.strike, left / YEAR, iv, c.call))
 
 
@@ -189,19 +200,24 @@ def usable(c: Contract, now: float, max_spread: float, min_left: float) -> bool:
 
 
 def best_contract(chain: list[Contract], spot: float, side: int, e: Endings, now: float, risk: float, capital: float, fees: tuple[float, float, float],
-                  max_spread: float, min_left: float) -> tuple[Value, int] | None:
-    """The strike and expiry with the best average for the money at risk, and how many contracts. Money in dollars."""
-    best = None
+                  max_spread: float, min_left: float, most_cost: float = float("inf"), wait: bool = False) -> tuple[Value, int] | str | None:
+    """The strike and expiry with the best average for the money at risk, and how many contracts. Money in dollars.
+    most_cost is in Bitcoin points. DEAR means that there are usable options, but all of them cost more than that."""
+    best, dear = None, False
     for c in chain:
         if c.call is not (side > 0) or abs(c.strike / spot - 1) > 0.03 or not usable(c, now, max_spread, min_left):
             continue
-        v = worth(c, spot, side, e, now, fees)
+        buy = wait_price(c) if wait else c.ask
+        v = worth(c, spot, side, e, now, fees, buy)
         if v is None or v.loss <= 0 or not 0.15 <= abs(v.delta) <= 0.85:
             continue
-        lots = int(min(risk / v.loss, 0.9 * capital / (c.ask * LOT), c.ask_size))
+        if v.cost / LOT / abs(v.delta) > most_cost:
+            dear = True
+            continue
+        lots = int(min(risk / v.loss, 0.9 * capital / (buy * LOT), c.ask_size))
         if lots < 1:
             continue
         score = v.average / v.loss          # per dollar at risk, so that small and large contracts compare fairly
         if best is None or score > best[2]:
             best = (v, lots, score)
-    return best and best[:2]
+    return best[:2] if best else DEAR if dear else None

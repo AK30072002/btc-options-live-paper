@@ -9,7 +9,7 @@ import numpy as np
 from .engine import Engine
 from .feeds import PERP
 from .forecast import History
-from .market import Quote, Trade
+from .market import OptionTrade, Quote, Trade
 from .options import YEAR, Contract, price
 from .report import write
 from .settings import Settings
@@ -79,7 +79,7 @@ class Market:
 
 
 def play(cfg: Settings, hours: float, edge: float, seed: int, folder: Path | None, start: float = 1_798_250_400.0, days: int = 40) -> dict | Engine:
-    m = Market(start, seed, edge)
+    m, sellers = Market(start, seed, edge), np.random.default_rng(seed + 1000)
     en = Engine(cfg)
     h = history(start, days * 1440, m.spot, m.rng, m.vol, edge * 0.35)
     tail = slice(-9 * 1440, None)
@@ -96,6 +96,9 @@ def play(cfg: Settings, hours: float, edge: float, seed: int, folder: Path | Non
             for c in cs:
                 if abs(c.strike / m.spot - 1) < 0.031 and c.expiry > m.now + 60:
                     en.on(m.option_quote(c))
+        for s in en.desk.waiting:              # now and then somebody sells at the bid
+            if sellers.random() < 0.01:
+                en.on(OptionTrade(s, m.now + 0.5, en.chain[s].bid, float(np.ceil(sellers.lognormal(3.5, 1.2))), -1))
         en.step(m.now + 0.6)
     en.finish(m.now + 1)
     return en if folder is None else write(en, folder, hours, start, m.now, demo=True)

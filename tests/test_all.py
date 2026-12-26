@@ -52,6 +52,27 @@ def test_who_was_in_a_hurry_on_every_exchange():
     assert feeds.kraken({"channel": "status", "type": "update", "data": []}) == [] and feeds._safely(feeds.binance, "not json", "x") == []
 
 
+def test_option_trades_are_read_only_while_an_order_waits(monkeypatch):
+    rows = [dict(timestamp=1798247160000000, price="107.5", size=12, buyer_role="maker")]
+    asked, got, want = [], [], {"C-BTC-90000-271226"}
+    monkeypatch.setattr(feeds, "get", lambda url, tries=4: asked.append(url) or {"result": list(rows)})
+
+    async def run():
+        t = asyncio.create_task(feeds.poll_option_trades(lambda: want, got.append, feeds.Status(), "x", .01))
+        await asyncio.sleep(.1)
+        rows.insert(0, dict(timestamp=1798247161000000, price="108", size=5, buyer_role="taker"))
+        await asyncio.sleep(.1)
+        want.clear()
+        await asyncio.sleep(.05)
+        n = len(asked)
+        await asyncio.sleep(.05)
+        t.cancel()
+        return n
+
+    n = asyncio.run(run())
+    assert [(e.price, e.size, e.side) for e in got] == [(107.5, 12, -1), (108, 5, 1)] and len(asked) == n and asked[0] == "x/v2/trades/C-BTC-90000-271226"
+
+
 def test_the_same_trade_is_never_counted_twice():
     a, b, c, d = (1, "5", 1, "taker"), (1, "5", 1, "taker"), (2, "6", 1, "maker"), (3, "6", 2, "maker")
     assert feeds.unseen([b, a], [b, a]) == [] and feeds.unseen([b, a], [d, c, b, a]) == [d, c] and feeds.unseen([c, b, a], [d, c]) == [d]
@@ -217,12 +238,17 @@ def test_sweep_and_large_orders():
 
 
 # -- the desk ------------------------------------------------------------------------------------------------
+def asking():
+    """The old way: pay the asking price, whatever the costs."""
+    return Settings(wait=0, max_cost=1e9)
+
+
 def signal(side=1, risk=600.0):
     return Signal("order_flow", side, 90000 - side * risk, 90000 + side * 2 * risk, 7200, 0.0, "test")
 
 
 def test_paper_fills_pay_the_ask_receive_the_bid_and_all_fees():
-    d, cs = Desk(Settings()), quoted(.5, T0)
+    d, cs = Desk(asking()), quoted(.5, T0)
     q = {c.symbol: c for c in cs}
     p = d.decide(signal(), "live", T0, 90000, 90000, .008, cs)
     assert p.risk <= 500 and not d.fill(T0 + .5, 90000, q)            # nothing fills before a second has passed
@@ -236,13 +262,13 @@ def test_paper_fills_pay_the_ask_receive_the_bid_and_all_fees():
 
 
 def test_stops_are_widened_until_costs_are_a_third_of_the_risk():
-    d = Desk(Settings())
+    d = Desk(asking())
     p = d.decide(signal(risk=60), "live", T0, 90000, 90000, .008, quoted(.5, T0))
     assert 90000 - p.stop > 180 and (p.target - 90000) == pytest.approx(2 * (90000 - p.stop)) and "widened" in p.note
 
 
 def test_limits_stop_the_account_but_the_trades_are_still_followed():
-    d, cs = Desk(Settings()), quoted(.5, T0)
+    d, cs = Desk(asking()), quoted(.5, T0)
     d.day_net[int(T0 // 86400)] = -4000.0
     p = d.decide(signal(), "live", T0, 90000, 90000, .008, cs)
     assert not p.counts and "day's loss limit" in p.note
@@ -250,12 +276,93 @@ def test_limits_stop_the_account_but_the_trades_are_still_followed():
 
 
 def test_no_quote_means_no_fill():
-    d, cs = Desk(Settings()), quoted(.5, T0)
+    d, cs = Desk(asking()), quoted(.5, T0)
     p = d.decide(signal(), "live", T0, 90000, 90000, .008, cs)
     for c in cs:
         c.ts = T0 - 100
     q = {c.symbol: c for c in cs}
     assert not d.fill(T0 + 5, 90000, q) and d.fill(T0 + 16, 90000, q)[0][0] == "missed" and not p.counts and p.net == 0
+
+
+def waiting_order(**k):
+    d, cs = Desk(Settings(max_cost=1e9, **k)), quoted(.5, T0)
+    q = {c.symbol: c for c in cs}
+    p = d.decide(signal(), "live", T0, 90000, 90000, .008, cs)
+    assert d.fill(T0 + 1.1, 90000, q)[0][0] == "waiting" and d.waiting == {p.symbol}
+    return d, q, p, q[p.symbol]
+
+
+def test_a_waiting_order_fills_only_when_someone_really_sells():
+    d, q, p, c = waiting_order()
+    assert c.bid < p.limit < c.ask and p.limit == pytest.approx(c.mid, abs=.1)
+    c.ts = T0 + 30
+    assert not d.fill(T0 + 30, 90000, q)                                   # time alone fills nothing
+    d.on_trade(p.symbol, T0 + 31, p.limit + 1, 1e6, -1)                    # a sale above our price, a buyer in a hurry, an old sale: none of them reach us
+    d.on_trade(p.symbol, T0 + 31, p.limit, 1e6, 1)
+    d.on_trade(p.symbol, T0 + .5, p.limit, 1e6, -1)
+    assert p.hit == 0 and not d.fill(T0 + 32, 90000, q)
+    want = p.lots
+    d.on_trade(p.symbol, T0 + 33, c.bid, want - 1, -1)
+    assert not d.fill(T0 + 34, 90000, q)
+    d.on_trade(p.symbol, T0 + 35, p.limit, 5, -1)
+    assert d.fill(T0 + 36, 90000, q)[0][0] == "open" and p.lots == want and p.buy == p.limit < p.ask0 and not d.waiting
+
+
+def test_a_waiting_order_fills_when_the_asking_price_comes_down_and_in_part():
+    d, q, p, c = waiting_order()
+    c.bid, c.ask, c.ask_size, c.ts = p.limit - 5, p.limit - .1, 4, T0 + 9
+    assert d.fill(T0 + 10, 90000, q)[0][0] == "open" and p.lots == 4 and p.buy == p.limit and p.buy_mid < p.limit     # the market came to us, so the middle is already lower
+
+
+def test_an_order_that_never_fills_is_no_trade_but_the_old_way_is_followed():
+    d, q, p, c = waiting_order()
+    c.ts = T0 + 62
+    assert d.fill(T0 + 62, 90100, q)[0][0] == "missed" and not p.counts and p.net == 0
+    m = d.live[0]
+    assert m.mode == "missed" and m.of == p.id and m.buy == p.ask0 and not m.counts and m.entry_spot == 90000
+    assert d.decide(signal(), "live", T0 + 700, 90000, 90000, .008, list(q.values())) is not None or "good enough" in d.why       # it does not block a new trade
+    d.on_price(T0 + 63, m.target)
+    d.fill(T0 + 64.1, m.target, q)
+    assert m.reason == "target" and m.net != 0 and d.cash == 20000 and not d.results("live")
+
+
+def test_a_trade_that_runs_away_is_not_chased():
+    d, q, p, c = waiting_order()
+    assert d.fill(T0 + 5, p.target + 1, q)[0][0] == "missed"
+    d.on_price(T0 + 5.1, p.target + 1)
+    assert d.live[0].reason == "target"
+
+
+def test_a_trade_is_skipped_when_its_costs_are_too_large_for_its_target():
+    d, cs = Desk(Settings()), quoted(.5, T0)
+    assert d.decide(signal(risk=60), "live", T0, 90000, 90000, .008, cs) is None and "costs" in d.why
+    s = d.live[0]
+    assert s.mode == "skipped" and not s.counts and "widened" in s.note and d.skipped == {"live: " + d.why: 1}
+    assert d.decide(signal(risk=60), "closed", T0, 90000, 90000, .008, cs) is None and len(d.live) == 1
+    p = d.decide(signal(risk=600), "live", T0, 90000, 90000, .008, cs)
+    assert p.mode == "live" and 90000 - p.stop == 600
+    from btcopt.options import delta as slope
+    c = next(c for c in cs if c.symbol == p.symbol)
+    points = (c.ask - c.bid) / 2 + float(fee(90000, c.mid, *FEES) + fee(90000, c.bid, *FEES)) / LOT
+    assert points / abs(slope(90000, c.strike, (c.expiry - T0) / YEAR, .5, c.call)) <= .2 * 1200 * 1.02
+
+
+def test_leaving_early_is_compared_with_staying():
+    d, cs = Desk(asking()), quoted(.5, T0)
+    q = {c.symbol: c for c in cs}
+    p = d.decide(signal(), "live", T0, 90000, 90000, .008, cs)
+    d.fill(T0 + 1.1, 90000, q)
+    d.turned(p, T0 + 20)
+    d.fill(T0 + 21.1, 89950, q)
+    h = d.live[0]
+    assert p.reason == "the orders turned round" and h.mode == "held" and h.of == p.id and h.buy == p.buy and not h.counts
+    cash = d.cash
+    d.on_price(T0 + 30, h.stop - 1)
+    d.fill(T0 + 31.1, h.stop - 1, q)
+    assert h.reason == "stop-loss" and d.cash == cash and Desk.load is not None
+    e = Desk(asking())
+    e.load(json.loads(json.dumps(d.dump())))
+    assert e.cash == cash and [x.mode for x in e.positions] == ["live", "held"]
 
 
 # -- whole sessions --------------------------------------------------------------------------------------------
@@ -317,6 +424,8 @@ def test_the_real_command_against_a_stand_in_exchange(tmp_path, monkeypatch):
             elif u == "/api/v3/klines":
                 i = np.where(h.ts * 1000 >= float(q["startTime"]))[0][:1000]
                 r = [[int(h.ts[k] * 1000), str(h.o[k]), str(h.h[k]), str(h.l[k]), str(h.c[k]), "1", 0, str(h.value[k]), 5, "1", str(h.taker_buy[k]), "0"] for k in i]
+            elif u.startswith("/v2/trades/") and u != "/v2/trades/BTCUSD":
+                r = {"result": [dict(timestamp=int((time.time() - 40) * 1e6), price="0.1", size=3, buyer_role="maker")]}
             elif u == "/v2/trades/BTCUSD":
                 r = {"result": list(listed)[::-1][:50]}
             else:
@@ -454,7 +563,7 @@ def test_a_fault_in_one_second_does_not_end_the_test(tmp_path, monkeypatch):
 
 
 def test_a_test_that_ended_unwatched_is_closed_at_recorded_prices_and_never_at_zero(tmp_path, monkeypatch):
-    cfg = Settings(data_dir=str(tmp_path))
+    cfg = Settings(data_dir=str(tmp_path), wait=0)
     en, cs = Engine(cfg), quoted(.5, T0)
     en.chain, en.first, en.last, en.price = {c.symbol: c for c in cs}, T0, T0, 90000.0
     p = en.desk.decide(signal(), "live", T0, 90000, 90000, .008, cs)

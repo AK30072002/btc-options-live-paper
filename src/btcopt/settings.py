@@ -16,6 +16,9 @@ class Settings:
     fee_cap: float = 0.035             # but never more than this share of the option price
     gst: float = 0.18                  # on the fee
     fill_delay: float = 1.0            # seconds between a decision and the paper fill
+    wait: float = 60.0                 # seconds an order waits between bid and ask; 0 pays the asking price at once
+    max_cost: float = 0.20             # skip a trade whose costs are more than this share of the setup's own target
+    early_exit: bool = True            # leave an order-flow trade when the orders turn round
     max_spread: float = 0.10           # bid-ask gap as a share of the option price
     min_hours_left: float = 3.0        # never buy an option that expires sooner
     expiries: int = 3                  # how many of the nearest expiries to choose from

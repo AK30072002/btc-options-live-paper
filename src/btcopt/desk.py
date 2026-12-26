@@ -1,19 +1,31 @@
-"""Paper trades at real quotes: bought at the asking price, sold at the bid, one second after the decision, with fees and GST."""
+"""Paper trades at real quotes, with fees and GST.
+
+Buying: one second after the decision an order waits between bid and ask. It fills only if the asking price comes down to it, or if
+sellers really trade at that price or lower. Otherwise there is no trade. Selling: at the bid, one second after the decision.
+
+The old way of doing things is followed beside it, without touching the account:
+missed    the order did not fill; bought at the asking price instead
+skipped   the costs were too large; bought all the same
+held      closed early because the orders turned round; kept to the stop, the target or the time limit
+"""
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 
 import numpy as np
 
-from .options import LOT, Contract, Value, best_contract, endings, fee
+from .options import DEAR, LOT, Contract, Value, best_contract, endings, fee, wait_price
 from .settings import Settings
 from .setups import Signal
+
+BESIDE = ("missed", "skipped", "held")
+TURNED = "the orders turned round"
 
 
 @dataclass(slots=True)
 class Position:
     id: int
-    mode: str                    # live or closed
+    mode: str                    # live or closed, or one of BESIDE
     setup: str
     side: int
     why: str
@@ -46,6 +58,13 @@ class Position:
     worst: float = 0.0
     buy_mid: float = 0.0
     agreed: bool | None = None   # did the finished candle still show the same signal?
+    placed: float = 0.0          # when the buy order went in, and at what price it waits
+    limit: float = 0.0
+    ask0: float = 0.0            # the asking price, the middle and Bitcoin at that moment
+    mid0: float = 0.0
+    spot0: float = 0.0
+    hit: float = 0.0             # contracts that sellers traded at our price or lower since then
+    of: int = 0                  # the trade that this one is compared with
 
     @property
     def open(self) -> bool:
@@ -60,6 +79,7 @@ class Desk:
         self.skipped: dict[str, int] = {}
         self.day_net: dict[int, float] = {}
         self._id = 0
+        self.why = ""                      # why the latest signal was not taken
 
     # -- readings ----------------------------------------------------------------------------------
     @property
@@ -69,6 +89,11 @@ class Desk:
     @property
     def live(self) -> list[Position]:
         return [p for p in self.positions if p.open]
+
+    @property
+    def waiting(self) -> set[str]:
+        """Options with an order of ours between bid and ask."""
+        return {p.symbol for p in self.positions if p.open and p.placed and not p.entry_ts}
 
     @property
     def cash(self) -> float:
@@ -81,19 +106,28 @@ class Desk:
         r = [p.net for p in self.results("live", setup)][-self.cfg.bench_after:]
         return len(r) >= self.cfg.bench_after and sum(r) <= 0
 
-    def skip(self, why: str) -> None:
-        self.skipped[why] = self.skipped.get(why, 0) + 1
+    def skip(self, mode: str, why: str) -> None:
+        self.why = why
+        self.skipped[f"{mode}: {why}"] = self.skipped.get(f"{mode}: {why}", 0) + 1
 
     # -- decisions -----------------------------------------------------------------------------------
     def decide(self, s: Signal, mode: str, now: float, price: float, index: float, sd_share: float, chain: list[Contract]) -> Position | None:
         """price is the future the signal was seen on, index is what the options settle on. Distances carry over one to one."""
-        if any(p.open and p.mode == mode and p.setup == s.setup for p in self.positions):
-            self.skip(f"{mode}: this setup already has an open trade")
+        busy = lambda k: any(p.open and p.mode == k and p.setup == s.setup for p in self.positions)  # noqa: E731
+        if busy(mode):
+            self.skip(mode, "this setup already has an open trade")
             return None
         got = self._choose(s, now, price, index, sd_share, chain)
-        if got is None:
-            self.skip(f"{mode}: no option with a good enough quote")
+        if got is None or got == DEAR:
+            self.skip(mode, got or "no option with a good enough quote")
+            if got and mode == "live" and not busy("skipped"):
+                old = self._choose(s, now, price, index, sd_share, chain, old=True)
+                if old:
+                    self._add(s, "skipped", now, price, old)
             return None
+        return self._add(s, mode, now, price, got)
+
+    def _add(self, s: Signal, mode: str, now: float, price: float, got: tuple[Value, int, float, float, float]) -> Position:
         v, lots, stop, target, wide = got
         inr = self.cfg.inr_per_usd
         counts = mode == "live"
@@ -108,18 +142,20 @@ class Desk:
         self.positions.append(p)
         return p
 
-    def _choose(self, s: Signal, now: float, price: float, index: float, sd_share: float, chain: list[Contract]) -> tuple[Value, int, float, float, float] | None:
+    def _choose(self, s: Signal, now: float, price: float, index: float, sd_share: float, chain: list[Contract], old: bool = False) -> tuple[Value, int, float, float, float] | str | None:
         stop, target = s.side * (price - s.stop), s.side * (s.target - price)
         limits = dict(risk=self.cfg.risk_per_trade / self.cfg.inr_per_usd, capital=self.cash / self.cfg.inr_per_usd, fees=self.fees, max_spread=self.cfg.max_spread,
                       min_left=self.cfg.min_hours_left * 3600)
+        if not old:            # against the setup's own target: moving the target away does not make it easier to reach
+            limits |= dict(most_cost=self.cfg.max_cost * target, wait=self.cfg.wait > 0)
         wide, best = 1.0, None
         for _ in range(3):
             hold = s.hold * (2 if wide > 1.5 else 1)
             sd = sd_share * index * np.sqrt(hold / 7200)
             e = endings(now, now + hold, stop * wide, target * wide, sd, s.push, 3600.0 if s.setup != "day_trend" else 1e9)
             best = best_contract(chain, index, s.side, e, now, **limits)
-            if best is None:
-                return None
+            if best is None or best == DEAR:
+                return best
             v = best[0]
             # Costs in Bitcoin points. A stop nearer than three times that would lose to costs alone.
             need = 3 * v.cost / LOT / abs(v.delta) / stop
@@ -151,11 +187,13 @@ class Desk:
     def fill(self, now: float, price: float, quotes: dict[str, Contract]) -> list[tuple[str, Position]]:
         """Fills whatever is due, at the quotes standing now."""
         out = []
-        for p in self.positions:
+        for p in list(self.positions):
             c = quotes.get(p.symbol)
             if not p.open:
                 continue
-            if not p.entry_ts and now >= p.decided + self.cfg.fill_delay:
+            if p.placed and not p.entry_ts:
+                self._wait(p, now, price, c, out)
+            elif not p.entry_ts and now >= p.decided + self.cfg.fill_delay:
                 fresh = c and 0 < c.bid < c.ask and now - c.ts < 30 and c.ask_size >= 1
                 if not fresh and now < p.decided + 15:
                     continue
@@ -164,8 +202,13 @@ class Desk:
                     out.append(("missed", p))
                     continue
                 p.lots = max(1, min(p.lots, int(c.ask_size)))
-                p.entry_ts, p.entry_spot, p.buy, p.buy_mid = now, price, c.ask, c.mid
-                out.append(("open", p))
+                p.placed, p.ask0, p.mid0, p.spot0 = now, c.ask, c.mid, price
+                p.limit = wait_price(c) if self.cfg.wait > 0 and p.mode not in BESIDE else c.ask
+                if p.limit >= c.ask:
+                    p.entry_ts, p.entry_spot, p.buy, p.buy_mid = now, price, c.ask, c.mid
+                    out.append(("open", p))
+                else:
+                    out.append(("waiting", p))
             elif p.entry_ts and p.exit_due and now >= p.exit_due:
                 fresh = c and c.bid > 0 and now - c.ts < 60
                 if not fresh and now < p.exit_due + 120:
@@ -173,6 +216,38 @@ class Desk:
                 self._close(p, now, price, c)
                 out.append(("close", p))
         return out
+
+    def _wait(self, p: Position, now: float, price: float, c: Contract | None, out: list) -> None:
+        """Nothing is assumed: the order fills when the asking price reaches it or when sellers have traded enough at its price or lower."""
+        new = c is not None and 0 < c.bid < c.ask and c.ts > p.placed
+        touched = new and c.ask <= p.limit
+        over = now >= p.placed + self.cfg.wait or p.side * (price - p.stop) <= 0 or p.side * (price - p.target) >= 0
+        got = p.hit + (c.ask_size if touched else 0)
+        if got >= p.lots or (got >= 1 and (touched or over)):
+            p.lots = min(p.lots, int(got))
+            p.entry_ts, p.entry_spot, p.buy, p.buy_mid = now, price, p.limit, c.mid if new else p.mid0
+            out.append(("open", p))
+        elif over:
+            p.exit_ts, p.reason, p.counts = now, "not filled: nobody sold at our price", False
+            out.append(("missed", p))
+            if p.mode == "live":
+                self._beside(p, "missed", entry_ts=p.placed, entry_spot=p.spot0, buy=p.ask0, buy_mid=p.mid0, exit_ts=0.0)
+
+    def on_trade(self, symbol: str, ts: float, price: float, size: float, side: int) -> None:
+        """Someone sold this option at the market. Our order was the best one waiting, so at our price or lower it would have been met first."""
+        for p in self.positions:
+            if p.open and p.symbol == symbol and p.placed and not p.entry_ts and side < 0 and ts >= p.placed and price <= p.limit:
+                p.hit += size
+
+    def _beside(self, p: Position, mode: str, **changes) -> None:
+        self._id += 1
+        self.positions.append(replace(p, id=self._id, mode=mode, of=p.id, counts=False, reason="", note="", agreed=None, **changes))
+
+    def turned(self, p: Position, now: float) -> None:
+        """Leaves early, and follows on what staying would have given."""
+        if p.mode == "live":
+            self._beside(p, "held")
+        self.leave(p, now, TURNED)
 
     def _close(self, p: Position, now: float, price: float, c: Contract | None) -> None:
         bid, mid = (c.bid, c.mid) if c and c.bid > 0 else (0.0, 0.0)

@@ -3,3 +3,10 @@ capital = 20000
 risk_per_trade = 500
 day_loss = 4000
 bench_after = 30
+
+# An order waits this many seconds between bid and ask. If nobody sells to it, there is no trade. 0 pays the asking price.
+wait = 60
+# A trade is skipped if its costs, there and back, are more than this share of the setup's own target.
+max_cost = 0.20
+# Leave an order-flow trade when the orders on all exchanges and in futures both turn round.
+early_exit = true

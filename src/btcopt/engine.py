@@ -7,10 +7,10 @@ from math import sqrt
 
 import numpy as np
 
-from .desk import Desk
+from .desk import BESIDE, Desk
 from .feeds import PERP, Event
 from .forecast import History, Start, VolForecast, fit_start, frames_say, sign
-from .market import FUTURES, VENUES, Board, Candle, Frame, Mark, Quote, Trade, Zone
+from .market import FUTURES, VENUES, Board, Candle, Frame, Mark, OptionTrade, Quote, Trade, Zone
 from .odds import KEYS, LiveOdds
 from .options import YEAR, Contract, implied, parse_symbol
 from .settings import Settings
@@ -97,6 +97,8 @@ class Engine:
                 c = self._contract(e.symbol)
                 if c:
                     c.bid, c.bid_size, c.ask, c.ask_size, c.ts = e.bid, e.bid_size, e.ask, e.ask_size, e.ts
+        elif isinstance(e, OptionTrade):
+            self.desk.on_trade(e.symbol, e.ts, e.price, e.size, e.side)
         elif isinstance(e, Mark):
             self.index = e.spot or self.index
             c = self._contract(e.symbol) if e.symbol != PERP else None
@@ -204,9 +206,7 @@ class Engine:
             p = self._take(s, "live", m)
             if p:
                 self._check.append((p.id, p.side))
-        for p in self.desk.live:                    # orders on all exchanges and in futures have both turned round
-            if p.mode == "live" and p.setup == "order_flow" and p.entry_ts and not p.exit_due and m.evidence["exchanges"] == m.evidence["futures"] == -p.side:
-                self.desk.leave(p, now, "the orders turned round")
+        self._turned(now, "live", m)
 
     def _burst(self, now: float, mode: str, seconds: float) -> None:
         z, zs = self.board.burst(now, seconds), self.zones[mode]
@@ -233,17 +233,21 @@ class Engine:
         self._check.clear()
         for s in self.closed_eye.look(m):
             self._take(s, "closed", m)
-        for p in self.desk.live:
-            if p.mode == "closed" and p.setup == "order_flow" and p.entry_ts and not p.exit_due and m.evidence["exchanges"] == m.evidence["futures"] == -p.side:
-                self.desk.leave(p, now, "the orders turned round")
+        self._turned(now, "closed", m)
+
+    def _turned(self, now: float, mode: str, m: Moment) -> None:
+        """Orders on all exchanges and in futures have both turned round."""
+        for p in self.desk.live if self.cfg.early_exit else []:
+            if p.mode == mode and p.setup == "order_flow" and p.entry_ts and not p.exit_due and m.evidence["exchanges"] == m.evidence["futures"] == -p.side:
+                self.desk.turned(p, now)
 
     def _take(self, s: Signal, mode: str, m: Moment):
         sd = self.vol.move(m.now, m.now + 7200, self.price)
         if not sd or not self.index:
-            self.desk.skip(f"{mode}: no forecast or index price yet")
+            self.desk.skip(mode, "no forecast or index price yet")
             return None
         p = self.desk.decide(s, mode, m.now, self.price, self.index, sd, list(self.chain.values()))
-        self.log(m.now, "signal", f"{SETUPS[s.setup]} {'up' if s.side > 0 else 'down'} ({SAID[mode]} candle) at {self.price:,.0f}: {s.why}" + ("" if p else "; not taken"))
+        self.log(m.now, "signal", f"{SETUPS[s.setup]} {'up' if s.side > 0 else 'down'} ({SAID[mode]} candle) at {self.price:,.0f}: {s.why}" + ("" if p else f"; not taken: {self.desk.why}"))
         return p
 
     def _each_minute(self, now: float) -> None:
@@ -270,8 +274,12 @@ class Engine:
         self.events.append(dict(ts=ts, kind=kind, text=text))
 
     def _tell(self, kind: str, p) -> None:
+        if p.mode in BESIDE:
+            return
         who = f"{SETUPS[p.setup]} ({SAID[p.mode]} candle)"
-        if kind == "open":
+        if kind == "waiting":
+            self.log(p.placed, "order", f"{who}: waiting to buy {p.lots} x {p.symbol} at ${p.limit:,.1f}, asking price ${p.ask0:,.1f}")
+        elif kind == "open":
             self.log(p.entry_ts, "open", f"{who}: bought {p.lots} x {p.symbol} at ${p.buy:,.1f}, stop {p.stop:,.0f}, target {p.target:,.0f}")
         elif kind == "close":
             self.log(p.exit_ts, "close", f"{who}: sold {p.symbol} at ${p.sell:,.1f}, {p.reason}, {'−' if p.net < 0 else '+'}₹{abs(p.net):,.0f} after ₹{p.costs:,.0f} of costs")
@@ -324,9 +332,9 @@ class Engine:
                          trades=fl.trades, quiet=now - fl.last if fl.last else None) for v, fl in b.flows.items()],
             push1=b.push(now, 60), push5=b.push(now, 300), busy=b.busy(now), vol=dict(forecast=self.vol.yearly(now, self.price), implied=self.implied_vol(now)),
             open=[dict(id=p.id, mode=p.mode, setup=SETUPS[p.setup], side=p.side, symbol=p.symbol, lots=p.lots, buy=p.buy, stop=p.stop, target=p.target, until=p.until, counts=p.counts, filled=bool(p.entry_ts),
-                       net=self.desk.marked(p, self.price or 0, self.chain.get(p.symbol)), risk=p.risk, average=p.average, why=p.why) for p in self.desk.live],
+                       net=self.desk.marked(p, self.price or 0, self.chain.get(p.symbol)), risk=p.risk, average=p.average, why=p.why) for p in self.desk.live if p.mode not in BESIDE],
             closed=[dict(id=p.id, mode=p.mode, setup=SETUPS[p.setup], side=p.side, symbol=p.symbol, lots=p.lots, buy=p.buy, sell=p.sell, entry=p.entry_ts, exit=p.exit_ts, reason=p.reason, gross=p.gross,
-                         costs=p.costs, net=p.net, counts=p.counts) for p in sorted(self.desk.done, key=lambda p: p.exit_ts) if p.entry_ts][-60:],
+                         costs=p.costs, net=p.net, counts=p.counts) for p in sorted(self.desk.done, key=lambda p: p.exit_ts) if p.entry_ts and p.mode not in BESIDE][-60:],
             cash=self.desk.cash, events=list(self.events)[-60:], skipped=self.desk.skipped, keys=KEYS)
 
 
