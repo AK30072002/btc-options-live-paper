@@ -36,7 +36,7 @@ jobs:
       - run: python3 -m venv .venv && .venv/bin/pip install -q .
       - run: .venv/bin/btc check --seconds 40
       - if: inputs.only_check
-        run: .venv/bin/btc check --raw --seconds 40
+        run: .venv/bin/btc check --markets
 
   close:
     name: Write down test ${{ inputs.close }}

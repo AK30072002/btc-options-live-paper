@@ -269,6 +269,45 @@ def awake(seconds: float) -> subprocess.Popen | None:
     return None
 
 
+def _markets() -> int:
+    """Which gold and silver contracts each exchange has, with today's activity."""
+    metal = ("XAU", "XAG", "PAXG", "XAUT", "SLV", "GOLD", "SILVER")
+    has = lambda s: any(m in str(s).upper() for m in metal)  # noqa: E731
+
+    def show(name: str, url: str, rows, line) -> None:
+        try:
+            got = [r for r in rows(feeds.get(url, 2)) if has(r)]
+            print(f"== {name}: {len(got)}")
+            for r in got[:14]:
+                print("  ", line(r))
+        except Exception as x:  # noqa: BLE001
+            print(f"== {name}: {x}")
+
+    pick = lambda r, *k: {x: r.get(x) for x in k}  # noqa: E731
+    show("Delta products", f"{feeds.REST}/v2/products?contract_types=perpetual_futures&page_size=1000", lambda d: d["result"],
+         lambda r: pick(r, "symbol", "description", "contract_value", "contract_unit_currency", "tick_size", "taker_commission_rate", "maker_commission_rate", "state", "trading_status"))
+    show("Delta tickers", f"{feeds.REST}/v2/tickers?contract_types=perpetual_futures", lambda d: d["result"], lambda r: pick(r, "symbol", "close", "spot_price", "turnover_usd", "oi", "oi_value_usd", "funding_rate", "quotes"))
+    show("Delta options on metals", f"{feeds.REST}/v2/tickers?contract_types=call_options&underlying_asset_symbols=XAUT,PAXG", lambda d: d["result"], lambda r: pick(r, "symbol", "turnover_usd", "quotes"))
+    show("Binance spot", "https://data-api.binance.vision/api/v3/ticker/24hr", lambda d: d, lambda r: pick(r, "symbol", "lastPrice", "quoteVolume", "count"))
+    show("OKX swaps", "https://www.okx.com/api/v5/market/tickers?instType=SWAP", lambda d: d["data"], lambda r: pick(r, "instId", "last", "volCcy24h"))
+    show("Bybit linear", "https://api.bybit.com/v5/market/tickers?category=linear", lambda d: d["result"]["list"], lambda r: pick(r, "symbol", "lastPrice", "turnover24h"))
+    show("Kraken", "https://api.kraken.com/0/public/AssetPairs", lambda d: list(d["result"].values()), lambda r: pick(r, "wsname"))
+    show("Coinbase", "https://api.exchange.coinbase.com/products", lambda d: d, lambda r: pick(r, "id", "status"))
+    show("Deribit", "https://www.deribit.com/api/v2/public/get_instruments?currency=any&kind=future", lambda d: d["result"], lambda r: pick(r, "instrument_name", "contract_size"))
+    for s in ("XAUTUSD", "PAXGUSD", "SLVONUSD"):
+        try:
+            r = feeds.get(f"{feeds.REST}/v2/trades/{s}", 2)["result"]
+            a, b = float(r[0]["timestamp"]), float(r[-1]["timestamp"])
+            print(f"{s}: latest {len(r)} trades cover {(a - b) / 1e6:.0f} seconds, newest {report.ist(a / 1e6)}")
+            now = int(time.time())
+            for p in ("", "MARK:", "OI:"):
+                c = feeds.get(f"{feeds.REST}/v2/history/candles?resolution=1m&symbol={p}{s}&start={now - 1800}&end={now}", 2)["result"] or []
+                print(f"   {p or 'price'} candles in 30 minutes: {len(c)}; {json.dumps(c[:1])}")
+        except Exception as x:  # noqa: BLE001
+            print(s, x)
+    return 0
+
+
 async def _raw(seconds: float) -> int:
     """What Delta really sends, word for word: the number of messages of each kind and the first two of each."""
     import websockets
@@ -359,6 +398,7 @@ def main(argv: list[str] | None = None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     c = sub.add_parser("check", help="try every live feed for half a minute")
     c.add_argument("--seconds", type=float, default=30)
+    c.add_argument("--markets", action="store_true", help="list the gold and silver contracts of each exchange")
     c.add_argument("--raw", action="store_true", help="show Delta's messages word for word")
     r = sub.add_parser("run", help="the live test")
     r.add_argument("--hours", type=float, default=12)
@@ -377,7 +417,7 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
     cfg = Settings.load(a.settings)
     if a.cmd == "check":
-        return asyncio.run(_raw(a.seconds) if a.raw else _check(a.seconds))
+        return _markets() if a.markets else asyncio.run(_raw(a.seconds) if a.raw else _check(a.seconds))
     if a.cmd == "demo":
         from .sim import play
         folder = Path(cfg.data_dir) / "demo"
