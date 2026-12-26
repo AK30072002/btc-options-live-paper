@@ -226,6 +226,33 @@ async def listen(name: str, url: str, hello: list, parse: Callable[[dict], list[
             wait = min(60.0, wait * 2)
 
 
+def unseen(old: list[tuple], new: list[tuple]) -> list[tuple]:
+    """Both lists are newest first. What is in the new one before the part that both share."""
+    for k in range(len(new)):
+        n = min(len(new) - k, len(old))
+        if n and new[k:k + n] == old[:n]:
+            return new[:k]
+    return new
+
+
+async def poll_trades(out: Callable[[Event], None], st: Status, rest: str = REST, every: float = 1.5) -> None:
+    """Delta accepts a subscription to its trades but (seen on 26 December 2026) sends none, so its list of the latest 50 is read again and again."""
+    old: list[tuple] | None = None
+    while True:
+        try:
+            rows = (await asyncio.to_thread(get, f"{rest}/v2/trades/{PERP}", 1))["result"]
+            new = [(r["timestamp"], r["price"], r["size"], r["buyer_role"]) for r in rows]
+            if old is not None:
+                for t, p, s, role in reversed(unseen(old, new)):
+                    out(Trade("delta", _when(t), _f(p), _f(s) * LOT, 1 if role == "taker" else -1))
+            old, st.state["delta trades"] = new or old, "connected"
+            await asyncio.sleep(every)
+        except (ConnectionError, KeyError, TypeError, ValueError) as x:
+            st.state["delta trades"] = f"trying again: {str(x)[:80]}"
+            log.warning("delta trades: %s", x)
+            await asyncio.sleep(5)
+
+
 def _safely(parse: Callable, raw, name: str) -> list[Event]:
     try:
         m = json.loads(raw)

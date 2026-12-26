@@ -32,6 +32,7 @@ class Run:
         self.leave_at = time.time() + part * 3600 if part else float("inf")
         self.over = False
         self.faults = 0
+        self.socket_trades = False    # Delta's socket has started to send trades, so its list is no longer needed
         folder.mkdir(parents=True, exist_ok=True)
         self.state = folder / "state.json"
         self.engine = Engine(cfg)
@@ -56,7 +57,13 @@ class Run:
     def on(self, e: Trade | Quote | Mark) -> None:
         if isinstance(e, Quote) and e.symbol == feeds.PERP:
             self.late.append(time.time() - e.ts)
+        elif isinstance(e, Trade) and e.venue == "delta":
+            self.socket_trades = True
         self.engine.on(e)
+
+    def listed(self, e: Trade) -> None:
+        if not self.socket_trades:
+            self.engine.on(e)
 
     def clock(self) -> float:
         """The exchange's time. A clock on this computer that is seconds wrong would otherwise spoil every candle."""
@@ -108,6 +115,7 @@ class Run:
         en, again = self.engine, asyncio.Event()
         jobs = [asyncio.create_task(feeds.listen("delta", self.socket, [], feeds.delta, None, self.on, self.status, again, lambda: feeds.delta_hello(self.expiries)))]
         jobs += [asyncio.create_task(feeds.listen(n, u, h, p, ping, self.on, self.status)) for n, (u, h, p, ping) in self.trades.items()]
+        jobs.append(asyncio.create_task(feeds.poll_trades(self.listed, self.status, self.rest)))
         web = None
         if port:
             from .web import serve
@@ -285,7 +293,7 @@ async def _check(seconds: float) -> int:
         got.setdefault(k, []).append(e)
 
     jobs = [feeds.listen("delta", feeds.SOCKET, [], feeds.delta, None, keep, st, None, lambda: feeds.delta_hello([x for _, x in exps[:2]]))]
-    jobs += [feeds.listen(n, u, h, p, g, keep, st) for n, (u, h, p, g) in feeds.TRADES.items()]
+    jobs += [feeds.listen(n, u, h, p, g, keep, st) for n, (u, h, p, g) in feeds.TRADES.items()] + [feeds.poll_trades(keep, st)]
     ts = [asyncio.create_task(j) for j in jobs]
     await asyncio.sleep(seconds)
     for t in ts:

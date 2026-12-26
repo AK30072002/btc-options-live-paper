@@ -52,6 +52,13 @@ def test_who_was_in_a_hurry_on_every_exchange():
     assert feeds.kraken({"channel": "status", "type": "update", "data": []}) == [] and feeds._safely(feeds.binance, "not json", "x") == []
 
 
+def test_the_same_trade_is_never_counted_twice():
+    a, b, c, d = (1, "5", 1, "taker"), (1, "5", 1, "taker"), (2, "6", 1, "maker"), (3, "6", 2, "maker")
+    assert feeds.unseen([b, a], [b, a]) == [] and feeds.unseen([b, a], [d, c, b, a]) == [d, c] and feeds.unseen([c, b, a], [d, c]) == [d]
+    assert feeds.unseen([a], [b, a]) == [] or feeds.unseen([a], [b, a]) == [b]
+    assert feeds.unseen([a], [d, c]) == [d, c] and feeds.unseen([], [a]) == [a]
+
+
 def test_option_names():
     c = parse_symbol("P-BTC-90000-271226")
     assert not c.call and c.strike == 90000 and c.expiry == T0 + 34 * 3600       # 5:30 PM India time on the 27th
@@ -297,7 +304,7 @@ def test_the_real_command_against_a_stand_in_exchange(tmp_path, monkeypatch):
     """Same addresses, same message forms, real sockets. Runs for half a minute."""
     import websockets
 
-    m = Market(time.time(), 3, 1.0)
+    m, listed = Market(time.time(), 3, 1.0), []
     m.now = math.floor(time.time())
     h = history(math.floor(time.time() / 60) * 60, 46 * 1440, m.spot, m.rng, .45, .2)
 
@@ -310,6 +317,8 @@ def test_the_real_command_against_a_stand_in_exchange(tmp_path, monkeypatch):
             elif u == "/api/v3/klines":
                 i = np.where(h.ts * 1000 >= float(q["startTime"]))[0][:1000]
                 r = [[int(h.ts[k] * 1000), str(h.o[k]), str(h.h[k]), str(h.l[k]), str(h.c[k]), "1", 0, str(h.value[k]), 5, "1", str(h.taker_buy[k]), "0"] for k in i]
+            elif u == "/v2/trades/BTCUSD":
+                r = {"result": list(listed)[::-1][:50]}
             else:
                 r = {"result": [dict(symbol=c.symbol, spot_price=str(m.spot), mark_vol=".45", oi="10", quotes=dict(best_bid=str(x.bid), bid_size="900", best_ask=str(x.ask), ask_size="900"))
                                 for c in m.contracts() if (x := m.option_quote(c))]}
@@ -337,7 +346,7 @@ def test_the_real_command_against_a_stand_in_exchange(tmp_path, monkeypatch):
                 if isinstance(e, Quote):
                     await ws.send(json.dumps(dict(type="ob_l1", sy="BTCUSD", ts=us, bp=str(e.bid), bs=str(e.bid_size), ap=str(e.ask), **{"as": str(e.ask_size)})))
                 elif e.venue == "delta":
-                    await ws.send(json.dumps(dict(type="trades", sy="BTCUSD", t=us, p=str(e.price), s=e.btc / LOT, r="t" if e.side > 0 else "m")))
+                    listed.append(dict(timestamp=us, price=str(e.price), size=e.btc / LOT, buyer_role="taker" if e.side > 0 else "maker"))       # the socket stays silent, as the real one does
             await ws.send(json.dumps(dict(type="ticker", sy="BTCUSD", sp=str(m.spot), ts=us, d=[])))
             await ws.send("this is not json")
             if n == 25 and len(asked) == 2:
@@ -371,7 +380,7 @@ def test_the_real_command_against_a_stand_in_exchange(tmp_path, monkeypatch):
     assert run.status.count["delta"] > 60 and (run.status.drops.get("delta", 0) <= 1) and run.status.count["binance"] > 80
     assert run.shift == pytest.approx(40, abs=1) and "candle" not in run.status.state
     assert run.engine.start_odds.checks > 5000 and run.engine.price and len(run.engine.chain) > 40 and s["covered"] > .5
-    assert began[0] == began[1] and states == [False, True] and run.faults == 0 and sent == [] and run.engine.board.flows["binance"].trades > run.status.count["binance"]
+    assert began[0] == began[1] and states == [False, True] and run.faults == 0 and sent == [] and len(listed) > 40 and .85 * len(listed) < run.engine.board.flows["delta"].trades <= len(listed) and run.engine.board.flows["binance"].trades > run.status.count["binance"]
     assert (tmp_path / "live" / "report.html").exists() and json.loads(run.state.read_text())["over"] is True
 
 
