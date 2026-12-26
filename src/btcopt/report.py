@@ -239,6 +239,20 @@ def write(en: Engine, folder: Path, hours: float, began: float, ended: float, de
     return s
 
 
+def markdown(s: dict, over: bool) -> str:
+    """The short form, which GitHub shows on a phone."""
+    a, one = s["live"], lambda n, g: f"| {n} | {g['trades']} | {g['won']} | {rs(g['gross'])} | {rs(g['costs'], False)} | {rs(g['net'])} |"
+    when = f"{ist(s['prices_from'] or s['began'])} to {ist(s['prices_to'] or s['ended'])}, India time"
+    lines = [f"# Bitcoin options: {'result of the live paper test' if over else 'live paper test, still running'}", "", f"{when}. Live prices covered {pc(min(1, s['covered']))} of {s['planned_hours']:g} hours, with {s['gaps']} gaps. Paper money only.", ""]
+    lines += [f"- {x}" for x in s["verdict"]] + ["", "| | Trades | Won | Before costs | Costs | Result |", "|---|---:|---:|---:|---:|---:|", one("Live candle", a), one("Finished candle", s["closed"])]
+    lines += [one(f"{n}, live", s["setups"][k]["live"]) for k, n in SETUPS.items()]
+    done = [t for t in s["trades"] if t["mode"] == "live" and t["entry_ts"]]
+    if done:
+        lines += ["", "## Live trades", "", "| Bought | Sold | Setup | Option | Closed by | Result |", "|---|---|---|---|---|---:|"]
+        lines += [f"| {ist(t['entry_ts'], '%H:%M')} | {ist(t['exit_ts'], '%H:%M')} | {SETUPS[t['setup']]} | {t['symbol']} | {t['reason']} | {rs(t['net'])} |" for t in sorted(done, key=lambda t: -t["entry_ts"])]
+    return "\n".join([*lines, "", "`report.html` has the charts: download it and open it in a browser. One session cannot prove a system.", ""])
+
+
 def _plain(x):
     return x.item() if hasattr(x, "item") else str(x)
 

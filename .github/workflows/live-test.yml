@@ -1,0 +1,49 @@
+# The 12-hour paper test on GitHub's computers. Public prices only: no login, no keys, no orders.
+name: Live paper test
+
+on:
+  workflow_dispatch:
+    inputs:
+      hours:
+        description: How many hours
+        default: "12"
+
+permissions:
+  contents: write        # to put the report in the branch "results"
+
+concurrency:
+  group: live-test
+
+env:
+  HOURS: ${{ inputs.hours }}
+  TAG: ${{ github.run_id }}
+
+jobs:
+  check:
+    name: Do the exchanges answer?
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -m venv .venv && .venv/bin/pip install -q .
+      - run: .venv/bin/btc check --seconds 40
+
+  test:
+    name: Part ${{ matrix.part }}
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 290
+    strategy:
+      max-parallel: 1      # one after the other: GitHub ends a job after 6 hours
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4] # three parts of 4 hours, and a spare in case one breaks off
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -m venv .venv && .venv/bin/pip install -q .
+      - run: |
+          git config user.name "AJAIKRISHNA V A"
+          git config user.email "ajaikrishna15718@gmail.com"
+          .venv/bin/btc run --hours "$HOURS" --part 4 --tag "$TAG" --port 0 --send 15 --push
+      - if: always()
+        run: cat "data/runs/$TAG/README.md" >> "$GITHUB_STEP_SUMMARY" || true

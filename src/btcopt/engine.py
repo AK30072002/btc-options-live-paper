@@ -1,6 +1,7 @@
 """Puts everything together. It is fed events and told the time, so tests can run a whole day in seconds."""
 from __future__ import annotations
 
+import time
 from collections import deque
 from math import sqrt
 
@@ -293,9 +294,9 @@ class Engine:
         eye = lambda w: dict(last=w.last, used=sorted(w.used))  # noqa: E731
         return dict(first=self.first, last=self.last, gaps=self.gaps, desk=self.desk.dump(), odds=self.odds.dump(), minutes=self.minutes, events=list(self.events),
                     live=eye(self.live_eye), closed=eye(self.closed_eye), start=dict(w=self.start_odds.w, sd=self.start_odds.sd, checks=self.start_odds.checks, right=self.start_odds.right),
-                    quality=self.vol.quality, venues={k: dict(trades=f.trades, bought=f.bought, sold=f.sold) for k, f in self.board.flows.items()})
+                    quality=self.vol.quality, venues={k: f.dump() for k, f in self.board.flows.items()})
 
-    def load(self, d: dict) -> None:
+    def load(self, d: dict, resume: float | None = None) -> None:
         self.first, self.last, self.gaps = d["first"], d["last"], [tuple(g) for g in d["gaps"]]
         self.desk.load(d["desk"])
         self.odds = LiveOdds.load(d["odds"])
@@ -305,8 +306,7 @@ class Engine:
             w.last, w.used = d[k]["last"], {tuple(u) for u in d[k]["used"]}
         self.start_odds = Start(**d["start"])
         for k, v in d["venues"].items():
-            f = self.board.flows[k]
-            f.trades, f.bought, f.sold = v["trades"], v["bought"], v["sold"]
+            self.board.flows[k].load(v, time.time() if resume is None else resume)
 
     def view(self) -> dict:
         now, m, b = self.now, self.moment, self.board

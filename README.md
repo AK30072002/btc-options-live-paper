@@ -24,6 +24,12 @@ On Windows, use `.venv\Scripts\` in place of `.venv/bin/`.
 - If it stops, start the same command again. It carries on with the same test, and the missing time is shown in the report as a gap.
 - The report is saved in `data/runs/<start time>/report.html`. With `--push` it also goes to the `results` branch here.
 
+## Or on GitHub's computers
+
+For power cuts: open **Actions**, then **Live paper test**, then **Run workflow**. It first checks for a minute that the exchanges answer, then runs in three parts of four hours that hand everything over to each other, with a break of a minute or two between them. The branch `results` shows how it is going, renewed every 15 minutes, and the final report.
+
+It uses about 12 hours of the account's included GitHub time. It is meant for single tests like this one, not for running all year.
+
 `btc demo` shows the same thing on made-up prices, in about a minute.
 
 ## What it does each second

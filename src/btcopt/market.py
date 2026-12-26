@@ -163,6 +163,18 @@ class Flow:
             return None
         return self._all * seconds / min(now - self.first, self.KEEP)
 
+    def dump(self) -> dict:
+        return dict(first=self.first, last=self.last, trades=self.trades, bought=round(self.bought), sold=round(self.sold),
+                    b=[[b.start, round(b.bought), round(b.sold), b.high, b.low] for b in self.b])
+
+    def load(self, d: dict, resume: float) -> None:
+        """Totals always come back. The recent orders only if the break was short enough for them to still say what is usual."""
+        self.trades, self.bought, self.sold = d["trades"], d["bought"], d["sold"]
+        if d.get("b") and resume - d["last"] < 600:
+            self.first, self.last = d["first"], d["last"]
+            self.b = deque(Bucket(*b) for b in d["b"])
+            self._all = float(sum(b.bought + b.sold for b in self.b))
+
 
 @dataclass(frozen=True, slots=True)
 class Zone:

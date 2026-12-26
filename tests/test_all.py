@@ -2,6 +2,7 @@ import asyncio
 import json
 import math
 import re
+import subprocess
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -351,19 +352,26 @@ def test_the_real_command_against_a_stand_in_exchange(tmp_path, monkeypatch):
     async def main():
         async with websockets.serve(delta, "127.0.0.1", 0) as a, websockets.serve(binance, "127.0.0.1", 0) as b:
             url = lambda s: f"ws://127.0.0.1:{s.sockets[0].getsockname()[1]}"  # noqa: E731
-            run = cli.Run(Settings(history_days=45), tmp_path / "live", 20 / 3600)
-            run.rest = run.binance = at
-            run.socket, run.trades = url(a), {"binance": (url(b), [], feeds.binance, None)}
-            await asyncio.to_thread(run.prepare)
-            run.began = time.time()
-            return run, await run.go(0)
+            for part in (12 / 3600, None):                 # two computers, one after the other
+                run = cli.Run(Settings(history_days=45), tmp_path / "live", 26 / 3600, "t", part, 1 / 60)
+                run.rest = run.binance = at
+                run.socket, run.trades = url(a), {"binance": (url(b), [], feeds.binance, None)}
+                await asyncio.to_thread(run.prepare)
+                run.leave_at = time.time() + part * 3600 if part else run.leave_at
+                began.append(run.began)
+                s = await run.go(0)
+                states.append(json.loads(run.state.read_text())["over"])
+            return run, s
 
+    began, states, sent = [], [], []
+    monkeypatch.setattr(cli, "publish", lambda f, n=5: sent.append((f / "README.md").read_text()))
     run, s = asyncio.run(main())
     rest.shutdown()
     assert asked[1]["payload"]["channels"][1]["name"] == "ob_l1" and asked[1]["payload"]["channels"][1]["symbols"][0] == "BTCUSD" and len(asked[1]["payload"]["channels"][1]["symbols"]) == 4
-    assert run.status.count["delta"] > 60 and run.status.drops["delta"] == 1 and run.status.count["binance"] > 80
+    assert run.status.count["delta"] > 60 and (run.status.drops.get("delta", 0) <= 1) and run.status.count["binance"] > 80
     assert run.shift == pytest.approx(40, abs=1) and "candle" not in run.status.state
     assert run.engine.start_odds.checks > 5000 and run.engine.price and len(run.engine.chain) > 40 and s["covered"] > .5
+    assert began[0] == began[1] and states == [False, True] and run.faults == 0 and sent == [] and run.engine.board.flows["binance"].trades > run.status.count["binance"]
     assert (tmp_path / "live" / "report.html").exists() and json.loads(run.state.read_text())["over"] is True
 
 
@@ -393,3 +401,43 @@ def test_marks_update_the_index_and_unknown_settings_are_refused(tmp_path):
     with pytest.raises(ValueError):
         Settings.load(tmp_path / "s.toml")
     assert Settings.load("config/settings.toml").capital == 20000
+
+
+def test_one_test_is_handed_from_computer_to_computer(real, tmp_path, monkeypatch):
+    git = lambda at, *a: subprocess.run(["git", *a], cwd=at, check=True, capture_output=True, text=True).stdout  # noqa: E731
+    git(tmp_path, "init", "-q", "--bare", "hub")
+    for k in ("one", "two"):
+        git(tmp_path, "clone", "-q", "hub", k)
+        git(tmp_path / k, "config", "user.name", "x")
+        git(tmp_path / k, "config", "user.email", "x@x")
+    monkeypatch.chdir(tmp_path / "one")
+    assert not (cli.fetch("77", Path("data")) / "state.json").exists()           # nothing there yet: a new test
+    run = cli.Run(Settings(), Path("data/77"), 12, "77")
+    run.engine = real
+    s = report.write(real, run.folder, 12, T0, T0 + 18000)
+    run.save()
+    run.files(s)
+    assert cli.publish(run.folder) and "still running" in (run.folder / "README.md").read_text()
+    monkeypatch.chdir(tmp_path / "two")
+    f = cli.fetch("77", Path("data"))
+    d = json.loads((f / "state.json").read_text())
+    assert d["tag"] == "77" and not d["over"] and not (cli.fetch("78", Path("data")) / "state.json").exists()
+    soon, late = Engine(Settings()), Engine(Settings())
+    soon.load(d["engine"], real.last + 90)
+    late.load(d["engine"], real.last + 3600)
+    assert len(soon.board.ready(real.last + 1)) == len(real.board.ready(real.last + 1)) > 5 and soon.board.push(real.last, 300) == pytest.approx(real.board.push(real.last, 300), abs=.001)
+    assert not late.board.ready(real.last + 1) and late.board.flows["delta"].trades == real.board.flows["delta"].trades
+    git(tmp_path / "two", "remote", "set-url", "origin", str(tmp_path / "gone"))
+    monkeypatch.setattr(cli.time, "sleep", lambda s: None)
+    with pytest.raises(SystemExit):
+        cli.fetch("79", Path("data"))                                           # no answer is not the same as "no test there"
+
+
+def test_a_fault_in_one_second_does_not_end_the_test(tmp_path, monkeypatch):
+    run = cli.Run(Settings(), tmp_path, 12)
+    monkeypatch.setattr(run.engine, "step", lambda now: 1 / 0)
+    for _ in range(50):
+        run.step()
+    with pytest.raises(ZeroDivisionError):
+        run.step()
+    assert "ZeroDivisionError" in run.engine.events[-1]["text"]
