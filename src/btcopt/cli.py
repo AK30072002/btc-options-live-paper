@@ -443,7 +443,7 @@ async def _check(seconds: float, markets: str) -> int:
     print(f"Option chain: {len(cs)} contracts, {len(exps)} expiries, nearest {report.ist(exps[0][0])}")
 
     def keep(k: str, e) -> None:
-        what = f"{e.venue} trades" if isinstance(e, Trade) else "option trades" if isinstance(e, OptionTrade) else "quotes" if isinstance(e, Quote) else "marks"
+        what = f"{e.venue} book" if isinstance(e, Depth) else f"{e.venue} trades" if isinstance(e, Trade) else "option trades" if isinstance(e, OptionTrade) else "quotes" if isinstance(e, Quote) else "marks"
         got.setdefault((k, what), []).append(e)
 
     jobs = [feeds.poll_option_trades(lambda: near, partial(keep, "BTC"), st)]
@@ -465,6 +465,10 @@ async def _check(seconds: float, markets: str) -> int:
             x = got.get((k, f"{v} trades"), [])
             n += bool(x)
             print(f"   {label:22s} {len(x):6d} trades  {x[-1] if x else ''}")
+        for v in ("delta", "bybit"):
+            x = got.get((k, f"{v} book"), [])
+            d = next((e for e in x if e.fresh), None)
+            print(f"   {v} order book: {len(x)} messages" + (f", {len(d.bids)} + {len(d.asks)} prices from {min(p for p, _ in d.bids):,} to {max(p for p, _ in d.asks):,}" if d and d.bids and d.asks else ""))
         ok &= bool(q) and (n >= 2 or not a.options)
     print(f"Option trades: {len(got.get(('BTC', 'option trades'), []))}. Lines: " + ", ".join(f"{k}: {v}" for k, v in st.state.items()))
     print("Ready." if ok else "Not ready: Delta's quotes for every market and at least two exchanges for Bitcoin are needed.")

@@ -12,7 +12,7 @@ class Settings:
     risk_per_trade: float = 500.0      # rupees lost if the stop is hit
     risk_together: float = 1_000.0     # rupees at risk in all open trades, counting markets that move together as one
     leverage: float = 10.0             # gold and silver futures: value held for each rupee of the account, at most
-    account: str = "locks"             # the setups whose trades count in the paper account, or "all"; the others are followed
+    account: str = "locks,wall"        # the setups whose trades count in the paper account, or "all"; the others are followed
     day_loss: float = 4_000.0          # rupees; no new trades after this
     inr_per_usd: float = 85.0          # Delta Exchange India converts at a fixed rate
     fee_rate: float = 0.0003           # of the Bitcoin value of the contract, each way

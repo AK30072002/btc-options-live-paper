@@ -203,7 +203,9 @@ def worth(c: Contract, spot: float, side: int, e: Endings, now: float, fees: tup
     buy_fee = fee(spot, buy, *fees)
     pay = (out - buy) * LOT - buy_fee - fee(s, out, *fees)
     stop = float(e.move[e.kind == 0][0])
-    at = max(0.0, price(spot + side * stop, c.strike, left / YEAR, iv, c.call) - half)
+    k = e.kind == 0
+    soon = float(np.dot(e.chance[k], e.time[k]) / e.chance[k].sum()) - now if e.chance[k].sum() > 0 else 0.0       # the option loses time value until the stop is hit
+    at = max(0.0, price(spot + side * stop, c.strike, (left - soon) / YEAR, iv, c.call) - half)
     loss = (buy - at) * LOT + buy_fee + fee(spot, at, *fees)
     return Value(c, float(np.dot(e.chance, pay)), float(e.chance[pay > 0].sum()), float(loss), float((buy - c.mid + half) * LOT + buy_fee + fee(spot, c.bid, *fees)), iv,
                  delta(spot, c.strike, left / YEAR, iv, c.call))
@@ -213,13 +215,36 @@ def usable(c: Contract, now: float, max_spread: float, min_left: float) -> bool:
     return 0 < c.bid < c.ask and now - c.ts < 30 and c.expiry - now > min_left and c.ask - c.bid <= max_spread * c.mid
 
 
+def parity(chain: list[Contract], now: float) -> tuple[dict[str, float], dict]:
+    """Call minus put plus strike must be the same number for every strike of one expiry. Where a pair breaks ranks by more than its own bid-ask gaps,
+    one of its two quotes is old or wrong. Gives the contracts that look too dear, by how much, and what was seen."""
+    pairs: dict[float, dict[float, dict[bool, Contract]]] = {}
+    for c in chain:
+        if not c.linear and 0 < c.bid < c.ask and now - c.ts < 30 and c.expiry - now > 3600:
+            pairs.setdefault(c.expiry, {}).setdefault(c.strike, {})[c.call] = c
+    dear, rows, worst, future = {}, 0, 0.0, None
+    for _, ks in sorted(pairs.items()):
+        got = [(k, x[True], x[False]) for k, x in ks.items() if len(x) == 2]
+        if len(got) < 5:
+            continue
+        f = float(np.median([a.mid - b.mid + k for k, a, b in got]))
+        future = future or f
+        for k, a, b in got:
+            rows += 1
+            off = a.mid - b.mid + k - f
+            if abs(off) > (a.ask - a.bid + b.ask - b.bid) / 2 + 2 * a.tick:
+                dear[a.symbol if off > 0 else b.symbol] = abs(off)
+                worst = max(worst, abs(off))
+    return dear, dict(rows=rows, odd=len(dear), worst=worst, future=future)
+
+
 def best_contract(chain: list[Contract], spot: float, side: int, e: Endings, now: float, risk: float, capital: float, fees: tuple[float, float, float],
-                  max_spread: float, min_left: float, most_cost: float = float("inf"), wait: bool = False, leverage: float = 1.0) -> tuple[Value, int] | str | None:
+                  max_spread: float, min_left: float, most_cost: float = float("inf"), wait: bool = False, leverage: float = 1.0, avoid: dict[str, float] | None = None) -> tuple[Value, int] | str | None:
     """The strike and expiry with the best average for the money at risk, and how many contracts. Money in dollars.
     most_cost is in Bitcoin points. DEAR means that there are usable options, but all of them cost more than that."""
     best, dear = None, False
     for c in chain:
-        if c.call is not (side > 0) or (not c.linear and abs(c.strike / spot - 1) > 0.03) or not usable(c, now, max_spread, min_left):
+        if c.call is not (side > 0) or (not c.linear and abs(c.strike / spot - 1) > 0.03) or not usable(c, now, max_spread, min_left) or c.symbol in (avoid or {}):
             continue
         buy = wait_price(c) if wait else c.ask
         v = worth(c, spot, side, e, now, fees, buy)

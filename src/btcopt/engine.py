@@ -9,14 +9,15 @@ from math import sqrt
 import numpy as np
 
 from . import ideas
-from .desk import BESIDE, Desk
+from .desk import BESIDE, GONE, Desk
 from .feeds import Event
 from .forecast import History, Start, VolForecast, fit_start, frames_say, sign
-from .market import BTC, Asset, Board, Candle, Frame, Mark, OptionTrade, Quote, Trade, Zone
+from .market import BTC, Asset, Board, Candle, Depth, Frame, Mark, OptionTrade, Quote, Trade, Zone
 from .odds import KEYS, LiveOdds
-from .options import YEAR, Contract, both_sides, implied, parse_symbol
+from .options import YEAR, Contract, both_sides, implied, parity, parse_symbol
 from .settings import Settings
 from .setups import SETUPS, Moment, Signal, Watcher
+from .walls import Eye, Wall, standing
 
 FRAMES = {"1m": 60, "5m": 300, "15m": 900, "1h": 3600, "4h": 14400}
 SAID = {"live": "live", "closed": "finished"}
@@ -66,6 +67,10 @@ class Engine:
         self._n = 0
         self.ends = float("inf")                   # when the test ends
         self._trapped: tuple = (None, None)        # renewed once a minute
+        self.eyes = {v: Eye(v) for v in ("delta", "bybit")}      # the order books
+        self.marks: list[tuple[float, str]] = []   # prices that matter, renewed once a minute
+        self._wall_of: dict[int, Wall] = {}        # the wall that a trade leans on
+        self.pairs = dict(checks=0, rows=0, odd=0, worst=0.0)     # calls against puts
 
     # -- before the start ----------------------------------------------------------------------------------
     def warm(self, delta_candles: History, market: History | None) -> None:
@@ -114,8 +119,12 @@ class Engine:
 
     # -- live events ------------------------------------------------------------------------------------------
     def on(self, e: Event) -> None:
-        if isinstance(e, Trade):
+        if isinstance(e, Depth):
+            self.eyes[e.venue].depth(e)
+        elif isinstance(e, Trade):
             self.board.add(e)
+            if e.venue in self.eyes:
+                self.eyes[e.venue].trade(e)
             if e.venue == "delta":
                 self._new_day(e.ts, e.price)
                 v = e.price * e.btc
@@ -253,7 +262,9 @@ class Engine:
         seen = done[-80:] + ([Candle(f5.run.start, f5.run.open, f5.run.high, f5.run.low, f5.run.close)] if live else [])
         near = [(h, l) for t, h, l in self.recent if t > now - 5400] + [(price, price)]
         extra = dict(levels=self.levels, lately=(min(x[1] for x in near), max(x[0] for x in near)), pocket=ideas.pocket(seen, price, atr), tired=ideas.tired([c.close for c in seen[-24:]]),
-                     absorbed=self._trapped[0], interest=self._trapped[1])
+                     absorbed=self._trapped[0], interest=self._trapped[1], walls=standing(list(self.eyes.values()), price), now15=self.board.push(now, 15), cost=self._cost(price),
+                     marks=self.marks + [(max(c.high for c in before), "the last hour's high"), (min(c.low for c in before), "the last hour's low")]
+                     + [(x, "a zone of large orders") for z in self.zones[side][-4:] for x in (z.low, z.high)])
         return Moment(now, price, atr, trends, self.vwap, self._moved(price), bar, min(c.low for c in before), max(c.high for c in before), p1, p5, e, p, self.zones[side], **extra)
 
     # -- time -----------------------------------------------------------------------------------------------------
@@ -267,6 +278,9 @@ class Engine:
         if now - self._second < 1.0 or now - self.last > QUIET or now < self._calm_from:
             return
         self._second = now
+        atr = self.frames["5m"].range(True)
+        for v, eye in self.eyes.items():
+            eye.step(now, 2 * atr, self.board.flows[v].usual(now, 60) or 0.0)
         m = self.moment = self.look(now, True)
         if m is None or not self.board.ready(now):
             return
@@ -277,6 +291,8 @@ class Engine:
             p = self._take(s, "live", m)
             if p:
                 self._check.append((p.id, p.side))
+                if s.setup == "wall":
+                    self._lean(p.id, s, m)
         self._turned(now, "live", m)
 
     def _burst(self, now: float, mode: str, seconds: float) -> None:
@@ -307,14 +323,51 @@ class Engine:
         self._turned(now, "closed", m)
 
     def _turned(self, now: float, mode: str, m: Moment) -> None:
-        """Orders on all exchanges and in futures have both turned round."""
+        """Orders on all exchanges and in futures have both turned round, or the wall that a trade leans on is gone while price is still near it."""
+        for i, w in list(self._wall_of.items()) if mode == "live" and self.cfg.early_exit else []:
+            p = next((x for x in self.desk.live if x.id == i), None)
+            if p is None or p.exit_due:
+                del self._wall_of[i]
+            elif w.end:
+                del self._wall_of[i]
+                if not p.entry_ts:
+                    self.desk.cancel(p, now, GONE[w.end])
+                    self._tell("missed", p)
+                elif p.side * (m.price - p.spot) < 0.8 * m.atr:
+                    self.desk.turned(p, now, GONE[w.end])
         for p in self.desk.live if self.cfg.early_exit else []:
             if p.mode == mode and p.setup == "order_flow" and p.entry_ts and not p.exit_due and m.evidence["exchanges"] == m.evidence["futures"] == -p.side:
                 self.desk.turned(p, now)
 
+    def _lean(self, i: int, s: Signal, m: Moment) -> None:
+        w = next((x.wall for x in m.walls if x.wall.held and round(x.wall.seen, 1) + (0.05 if x.wall.venue == "delta" else 0.0) == s.key), None)
+        if w:
+            self._wall_of[i] = w
+
+    def _cost(self, price: float) -> float:
+        """What a trade costs there and back, in price: as the latest contract was priced, or a rough share."""
+        return self.desk.cost_points or price * self.asset.rough_cost
+
+    def _marked(self, now: float) -> list[tuple[float, str]]:
+        """Prices where many have reason to act."""
+        out = []
+        if self.levels:
+            out += list(zip(self.levels, ("yesterday's value area low", "yesterday's most traded price", "yesterday's value area high")))
+        today = ideas.value_area(*zip(*self.today)) if len(self.today) >= 60 else None
+        if today:
+            out += list(zip(today, ("today's value area low", "today's most traded price", "today's value area high")))
+        ks = [c for c in self.chain.values() if not c.linear and c.oi > 0 and c.expiry - now > 3600]
+        if ks and self.price:
+            first, by = min(c.expiry for c in ks), {}
+            for c in ks:
+                if c.expiry == first and abs(c.strike / self.price - 1) < 0.03:
+                    by[c.strike] = by.get(c.strike, 0.0) + c.oi
+            out += [(k, f"the {k:,.0f} strike, one of the three largest") for k in sorted(by, key=by.get, reverse=True)[:3]]
+        return out
+
     def _follow(self, s: Signal, m: Moment) -> None:
         """Every live signal, taken or not, is also followed on price alone, beside its coin-flip twin and the version with a near target."""
-        cost = self.desk.cost_points or m.price * self.asset.rough_cost
+        cost = self._cost(m.price)
         busy = {(t.setup, t.kind) for t in self._open_tracks}
         new = [t for t in ideas.tracks(self._n + 1, s.setup, s.side, m.now, m.price, s.side * (m.price - s.stop), s.side * (s.target - m.price), s.hold, m.atr, cost, self.ends)
                if (t.setup, "near" if t.kind == "near" else "signal") not in busy]
@@ -328,6 +381,8 @@ class Engine:
         if not sd or not self.index:
             self.desk.skip(mode, "no forecast or index price yet")
             return None
+        if self.asset.options:
+            self.desk.avoid = parity(list(self.chain.values()), m.now)[0]
         p = self.desk.decide(s, mode, m.now, self.price, self.index, sd, list(self.chain.values()))
         self.log(m.now, "signal", f"{SETUPS[s.setup]} {'up' if s.side > 0 else 'down'} ({SAID[mode]} candle) at {self.price:,.{self.asset.digits}f}: {s.why}" + ("" if p else f"; not taken: {self.desk.why}"))
         return p
@@ -339,6 +394,11 @@ class Engine:
         a = self.frames["5m"].range(True)
         self.minutes.append((round(now), self.price, b.push(now, 60), b.push(now, 300), a, self.odds.p, self.vol.yearly(now, self.price), self.implied_vol(now), self.vwap, len(b.ready(now))))
         self._trapped = ideas.absorbed(self.minutes, a), ideas.interest(self.oi, now)
+        self.marks = self._marked(now)
+        if self.asset.options:
+            _, x = parity(list(self.chain.values()), now)
+            q = self.pairs
+            self.pairs = dict(checks=q["checks"] + bool(x["rows"]), rows=q["rows"] + x["rows"], odd=q["odd"] + x["odd"], worst=max(q["worst"], x["worst"]))
 
     def implied_vol(self, now: float) -> float | None:
         """What at-the-money options assume, from the nearest usable expiry."""
@@ -394,7 +454,8 @@ class Engine:
         return dict(first=self.first, last=self.last, gaps=self.gaps, desk=self.desk.dump(), odds=self.odds.dump(), minutes=self.minutes, events=list(self.events),
                     live=eye(self.live_eye), closed=eye(self.closed_eye), start=dict(w=self.start_odds.w, sd=self.start_odds.sd, checks=self.start_odds.checks, right=self.start_odds.right),
                     quality=self.vol.quality, venues={k: f.dump() for k, f in self.board.flows.items()},
-                    flip=self.flip, levels=self.levels, tracks=[asdict(t) for t in self.tracks], n=self._n)
+                    flip=self.flip, levels=self.levels, tracks=[asdict(t) for t in self.tracks], n=self._n,
+                    walls={v: e.count for v, e in self.eyes.items()}, pairs=self.pairs)
 
     def load(self, d: dict, resume: float | None = None) -> None:
         self.first, self.last, self.gaps = d["first"], d["last"], [tuple(g) for g in d["gaps"]]
@@ -409,6 +470,9 @@ class Engine:
         self.levels = tuple(d["levels"]) if d.get("levels") else self.levels
         self.tracks = [ideas.Track(**t) for t in d.get("tracks", [])]
         self._open_tracks = [t for t in self.tracks if not t.end]
+        for v, c in d.get("walls", {}).items():
+            self.eyes[v].count = c
+        self.pairs = d.get("pairs", self.pairs)
         for k, v in d["venues"].items():
             self.board.flows[k].load(v, time.time() if resume is None else resume)
 

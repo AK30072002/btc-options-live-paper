@@ -16,6 +16,7 @@ TIMES = 5.0          # a wall is this many times what usually waits in a step of
 STAYS = 15.0         # seconds it must have been there before price came to it
 HEAVY = 0.30         # this share of the wall must have been traded into it
 LEFT = 0.50          # and this share must still be there
+LATE = 3.0           # seconds that trades may arrive after the change of the book
 
 
 @dataclass(slots=True)
@@ -31,8 +32,9 @@ class Wall:
     met: float = 0.0         # when price came to it
     hit: float = 0.0         # traded into it since then
     held: float = 0.0        # when it had passed the test
-    end: str = ""            # pulled, eaten or left
-    over: float = 0.0
+    end: str = ""            # pulled or eaten
+    over: float = 0.0        # when it was gone; late trades may still explain it for a moment
+    lost: float = 0.0        # how much was gone then
 
     @property
     def near(self) -> float:
@@ -68,20 +70,21 @@ class Ladder:
 class Eye:
     """Watches the walls of one exchange."""
 
-    def __init__(self, venue: str, tick: float):
+    def __init__(self, venue: str, tick: float = 0.0):
         self.venue, self.tick, self.book = venue, tick, Ladder()
         self.walls: list[Wall] = []
         self.count = dict(seen=0, met=0, held=0, pulled=0, eaten=0)
         self.mid = 0.0
         self.usual: dict[int, float] = {}               # what usually waits in one step, slowly renewed
         self.ended: deque[Wall] = deque(maxlen=50)
-        self._from = 0.0
 
     def depth(self, d: Depth) -> None:
         if d.fresh:
             self.walls.clear()                          # after a break nobody knows what happened to them
-            self._from = d.ts
         self.book.put(d)
+        if d.fresh:
+            p = sorted([*self.book.bids, *self.book.asks])
+            self.tick = min((round(b - a, 6) for a, b in zip(p, p[1:]) if b - a > 1e-6), default=self.tick)
 
     def trade(self, t: Trade) -> None:
         for w in self.walls:
@@ -92,7 +95,7 @@ class Eye:
     def step(self, now: float, reach: float, minute: float) -> None:
         """reach: how far from the price to look. minute: what usually trades here in a minute, in dollars."""
         q = self.book.best()
-        if q is None or now - self.book.ts > 15:
+        if q is None or not self.tick or now - self.book.ts > 15:
             self.walls.clear()
             return
         bid, ask = q
@@ -128,10 +131,14 @@ class Eye:
             if not w.met and (bid <= w.high if side > 0 else ask >= w.low):
                 w.met = now
             through = ask <= w.low if side > 0 else bid >= w.high
-            gone = w.size < 0.4 * w.peak
-            if through or gone:
-                w.end = "eaten" if w.hit >= 0.5 * (w.peak - w.size) else "pulled"
-                w.over = now
+            if not through and w.size >= 0.4 * w.peak:
+                w.over = 0.0
+            elif not w.over:
+                w.over, w.lost = now, w.peak - w.size
+            if w.over:
+                if now - w.over < LATE:
+                    continue
+                w.end = "eaten" if w.met and w.hit >= 0.5 * w.lost else "pulled"
                 self.walls.remove(w)
                 if w.met and w.met - w.seen >= STAYS:
                     self.count["met"] += not w.held
@@ -141,3 +148,17 @@ class Eye:
                 w.held = now
                 self.count["held"] += 1
                 self.count["met"] += 1
+
+
+@dataclass(frozen=True, slots=True)
+class Seen:
+    """A wall in the prices that we trade at."""
+
+    wall: Wall
+    low: float
+    high: float
+    dollars: float
+
+
+def standing(eyes: list[Eye], price: float) -> list[Seen]:
+    return [Seen(w, w.low * price / e.mid, w.high * price / e.mid, w.size * e.mid) for e in eyes if e.mid for w in e.walls if not w.over]

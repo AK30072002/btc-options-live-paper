@@ -22,6 +22,7 @@ from .setups import Signal
 
 BESIDE = ("missed", "skipped", "held")
 TURNED = "the orders turned round"
+GONE = {"pulled": "the wall was pulled", "eaten": "the wall was eaten"}
 
 
 @dataclass(slots=True)
@@ -87,6 +88,7 @@ class Desk:
         self.together: list[Desk] = [self]                 # the desks that share one account
         self.room: Callable[[int, float], float] | None = None      # side and rupees wanted: how many may be risked
         self.cost_points = 0.0                             # what the latest contract would cost, there and back, in price
+        self.avoid: dict[str, float] = {}                  # options whose price breaks ranks with the others
         self.positions: list[Position] = []
         self.skipped: dict[str, int] = {}
         self.day_net: dict[int, float] = {}
@@ -174,7 +176,7 @@ class Desk:
     def _choose(self, s: Signal, now: float, price: float, index: float, sd_share: float, chain: list[Contract], old: bool = False) -> tuple[Value, int, float, float, float] | str | None:
         stop, target = s.side * (price - s.stop), s.side * (s.target - price)
         limits = dict(risk=self.cfg.risk_per_trade / self.cfg.inr_per_usd, capital=self.cash / self.cfg.inr_per_usd, fees=self.fees, max_spread=self.cfg.max_spread,
-                      min_left=self.cfg.min_hours_left * 3600, leverage=self.cfg.leverage)
+                      min_left=self.cfg.min_hours_left * 3600, leverage=self.cfg.leverage, avoid=self.avoid)
         if not old:            # against the setup's own target: moving the target away does not make it easier to reach
             limits |= dict(most_cost=self.cfg.max_cost * target, wait=self.cfg.wait > 0)
         wide, best = 1.0, None
@@ -273,11 +275,15 @@ class Desk:
         self._id += 1
         self.positions.append(replace(p, id=self._id, mode=mode, of=p.id, counts=False, reason="", note="", agreed=None, **changes))
 
-    def turned(self, p: Position, now: float) -> None:
+    def turned(self, p: Position, now: float, why: str = TURNED) -> None:
         """Leaves early, and follows on what staying would have given."""
         if p.mode == "live":
             self._beside(p, "held")
-        self.leave(p, now, TURNED)
+        self.leave(p, now, why)
+
+    def cancel(self, p: Position, now: float, why: str) -> None:
+        """Takes back an order that is still waiting."""
+        p.exit_ts, p.reason, p.counts = now, f"not filled: {why}", False
 
     def _close(self, p: Position, now: float, price: float, c: Contract | None) -> None:
         bid, mid = (c.bid, c.mid) if c and c.bid > 0 else (0.0, 0.0)

@@ -10,8 +10,9 @@ from dataclasses import dataclass, field
 from .market import Candle, Zone
 from .odds import NAMES
 from .options import push_from
+from .walls import Seen
 
-SETUPS = {"locks": "Four locks", "day_trend": "Day trend", "order_flow": "Order flow", "block": "Large orders", "sweep": "Failed breakout"}
+SETUPS = {"locks": "Four locks", "wall": "Wall test", "day_trend": "Day trend", "order_flow": "Order flow", "block": "Large orders", "sweep": "Failed breakout"}
 
 
 @dataclass(slots=True)
@@ -38,6 +39,10 @@ class Moment:
     tired: int = 0                                        # +1 a fall looks used up, -1 a rise
     absorbed: tuple[float, float] | None = None           # net orders of 15 minutes, and how far price refused to follow
     interest: float | None = None                         # rise of open interest against its usual change
+    walls: list[Seen] = field(default_factory=list)       # large orders waiting in the book now
+    marks: list[tuple[float, str]] = field(default_factory=list)      # prices that matter, and what they are
+    now15: float | None = None                            # net orders of the last 15 seconds
+    cost: float = 0.0                                     # there and back, in price
 
 
 @dataclass(frozen=True, slots=True)
@@ -151,8 +156,32 @@ def locks(m: Moment) -> Signal | None:
     return best
 
 
-RULES = {"locks": locks, "day_trend": day_trend, "order_flow": order_flow, "block": block, "sweep": sweep}
-REST = {"locks": 600.0, "day_trend": 4 * 3600.0, "order_flow": 600.0, "block": 300.0, "sweep": 300.0}      # seconds before the same setup may fire again
+def wall(m: Moment) -> Signal | None:
+    """Heavy orders ran into a wall at a price that matters, the wall stayed, and price did not get through. The trade goes away from the wall,
+    because those who ran into it are stuck. If the wall is pulled or eaten later, the reason for the trade is gone too."""
+    a, best = m.atr, None
+    for s in m.walls:
+        w = s.wall
+        side, near, far = w.side, s.high if w.side > 0 else s.low, s.low if w.side > 0 else s.high
+        off = side * (m.price - near)
+        if not w.held or m.now - w.held > 600 or not 0.03 * a <= off <= 0.6 * a or (m.now15 or 0) * side < -0.1:
+            continue
+        at = min(((max(s.low - p, p - s.high, 0.0), name, p) for p, name in m.marks), default=None)
+        if at is None or at[0] > 0.35 * a:
+            continue
+        risk = max(0.8 * a, side * (m.price - far) + 0.2 * a)
+        if risk > 3 * a or (best and best[0] >= w.times):
+            continue
+        ahead = [p for p, _ in m.marks] + [x.low if x.wall.side < 0 else x.high for x in m.walls if x.wall.side == -side]
+        goals = [d for p in ahead if max(1.5 * risk, 5 * m.cost) <= (d := side * (p - m.price)) <= 4 * risk]
+        target = min(goals) if goals else min(4 * risk, max(2.5 * risk, 5.2 * m.cost))
+        why = f"wall of ${s.dollars / 1e6:,.1f} m {'under' if side > 0 else 'over'} the price at {at[1]}, {w.times:.0f} times the usual size, held against {w.hit / w.peak:.0%} of its size"
+        best = (w.times, Signal("wall", side, m.price - side * risk, m.price + side * target, 3 * 3600, 0.0, why, round(w.seen, 1) + (0.05 if w.venue == "delta" else 0.0)), w)
+    return best[1] if best else None
+
+
+RULES = {"locks": locks, "wall": wall, "day_trend": day_trend, "order_flow": order_flow, "block": block, "sweep": sweep}
+REST = {"locks": 600.0, "wall": 300.0, "day_trend": 4 * 3600.0, "order_flow": 600.0, "block": 300.0, "sweep": 300.0}      # seconds before the same setup may fire again
 
 
 class Watcher:

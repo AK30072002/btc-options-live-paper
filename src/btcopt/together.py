@@ -13,6 +13,7 @@ from .market import ASSETS
 from .report import CSS, _group, _h, _plain, _price_chart, _said, _table, _tone, ist, pc, rs, summary
 from .settings import Settings
 from .setups import SETUPS
+from .walls import TIMES
 
 START_LINK = {frozenset(("GOLD", "SILVER")): 0.8}      # before there is enough live data; every other pair starts at 0.15
 
@@ -78,6 +79,9 @@ def summary_all(b: Book, hours: float, began: float, ended: float) -> dict:
              twins=dict(all=_twins(*(e.tracks for e in b.engines.values())), market={k: _twins(e.tracks) for k, e in b.engines.items()}, setup={x: _twins(*([t for t in e.tracks if t.setup == x] for e in b.engines.values())) for x in SETUPS}),
              shuffled=ideas.shuffled(net), halves=[_half([t.r for t in seen if (t.ts < half) == first]) for first in (True, False)],
              links={f"{x}-{y}": v for (x, y), v in b.links().items()}, orders=sum(e.desk._in_account(p.setup) and p.mode == "live" and bool(p.placed) for e in b.engines.values() for p in e.desk.positions))
+    s["walls"] = {k: {v: dict(e.count) for v, e in en.eyes.items()} for k, en in b.engines.items()}
+    s["pairs"] = {k: en.pairs for k, en in b.engines.items() if en.asset.options}
+    s["counted"] = [x for x in SETUPS if next(iter(b.engines.values())).desk._in_account(x)]
     s["verdict"] = verdict(s, b.cfg)
     s["trades"] = [dict(market=k) | {x: getattr(p, x) for x in p.__slots__} for k, e in b.engines.items() for p in e.desk.done]
     return s
@@ -95,7 +99,7 @@ def verdict(s: dict, cfg: Settings) -> list[str]:
     a, t = s["account"], s["twins"]["all"]
     n = lambda k, w: f"{k} {w}{'s' * (k != 1)}"  # noqa: E731
     out = [f"The paper account went from {rs(s['capital'], False)} to {rs(s['cash'], False)}: {rs(a['net'])} in {n(a['trades'], 'trade')}, {a['won']} won." if a["trades"]
-           else "The paper account made no trades: the four locks never opened together at a price worth paying."]
+           else "The paper account made no trades: no setup of the account found one worth its costs."]
     if a["trades"]:
         out.append(f"Before costs these trades made {rs(a['gross'])}. Costs took {rs(a['costs'], False)}.")
     if t["n"]:
@@ -112,8 +116,9 @@ def page_all(b: Book, s: dict) -> str:
     a, tw, names = s["account"], s["twins"], s["names"]
     head = ["", "Trades", "Won", "Before costs", "Costs", "Result"]
     row = lambda n, g: [n, g["trades"], f"{g['won']} ({pc(g['won'] / g['trades'])})" if g["trades"] else "–", _tone(g["gross"]) if g["trades"] else "–", rs(g["costs"], False) if g["trades"] else "–", _tone(g["net"]) if g["trades"] else "–"]  # noqa: E731
-    new = [r for k, m in s["markets"].items() for r in (row(f"{names[k]}, live candle", m["setups"]["locks"]["live"]), row(f"<span class=dim>{names[k]}, finished candle</span>", m["setups"]["locks"]["closed"]))]
-    olds = [row(f"{names[k]}: {SETUPS[x]}", m["setups"][x]["live"]) for x in SETUPS if x != "locks" for k, m in s["markets"].items() if m["setups"][x]["live"]["trades"]]
+    new = [r for x in s["counted"] for k, m in s["markets"].items() for r in (row(f"{SETUPS[x]}, {names[k]}, live candle", m["setups"][x]["live"]),
+                                                                              row(f"<span class=dim>{SETUPS[x]}, {names[k]}, finished candle</span>", m["setups"][x]["closed"]))]
+    olds = [row(f"{names[k]}: {SETUPS[x]}", m["setups"][x]["live"]) for x in SETUPS if x not in s["counted"] for k, m in s["markets"].items() if m["setups"][x]["live"]["trades"]]
     say = lambda n, t: [n, t["n"], _num(t["signal"]), _num(t["coin"]), f"{t['right']} of {t['n']}" if t["n"] else "–", "–" if t["t"] is None else f"{t['t']:+.1f}"]  # noqa: E731
     flips = [say("<b>All signals</b>", tw["all"])] + [say(names[k], t) for k, t in tw["market"].items()] + [say(SETUPS[x], t) for x, t in tw["setup"].items() if t["n"]]
     near = lambda n, t: [n, t["n"], f"{t['won']} ({pc(t['won'] / t['n'])})" if t["n"] else "–", pc(t["need"]), t["stop"], t["cut"], _tone(t["points"] * b.cfg.risk_per_trade) if t["n"] + t["cut"] else "–"]  # noqa: E731
@@ -127,6 +132,8 @@ def page_all(b: Book, s: dict) -> str:
     three = "".join(f"<li>{_h(names[k])}: {_h(x)}</li>" for k, m in s["markets"].items() for x in _said(m["changes"]))
     trades = [[ist(p.entry_ts, "%H:%M"), ist(p.exit_ts, "%H:%M"), names[k], f"{SETUPS[p.setup]}{'' if p.counts else ' <span class=dim>(followed)</span>'}", _h(p.symbol), p.lots, f"${p.shown(p.buy):,.2f}", f"${p.shown(p.sell):,.2f}", _h(p.reason),
                _h(p.why), _tone(p.net)] for k, e in b.engines.items() for p in sorted(e.desk.results("live"), key=lambda p: p.entry_ts) if e.desk._in_account(p.setup)]
+    book = [[f"{names[k]}, {'Delta' if v == 'delta' else 'Bybit'}", *(f"{c[x]:,}" for x in ("seen", "met", "held", "pulled", "eaten"))] for k, w in s["walls"].items() for v, c in w.items()]
+    pairs = "".join(f"<li>{_h(names[k])}: {q['rows']:,} pairs of a call and a put were compared. {q['odd']:,} broke ranks by more than their own bid-ask gaps, the furthest by ${q['worst']:,.1f}. An option that looks too dear this way is not bought.</li>" for k, q in s["pairs"].items() if q["rows"])
     charts = ""
     for k, e in b.engines.items():
         m, mv, d = s["markets"][k], s["markets"][k].get("movement") or {}, e.asset.digits
@@ -141,16 +148,19 @@ def page_all(b: Book, s: dict) -> str:
     return f"""<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>{title}</title><style>{CSS}</style><main>
 <h1>{title}</h1><p class=dim>{ist(s['began'])} to {ist(s['ended'])}, India time. Live prices, paper money only.</p>
 <p class="big {'pos' if a['net'] > 0 else 'neg' if a['net'] < 0 else ''}">{rs(a['net'])}</p><ul>{''.join(f'<li>{_h(x)}</li>' for x in s['verdict'])}</ul>
-<h2>The new idea: four locks</h2><section>{_table(head, new, set(range(1, 6)))}</section>
-<p class=dim>A trade needs a good place, orders on its side, and the other side trapped or time on its side. Only these trades count in the account.</p>
+<h2>The setups that count</h2><section>{_table(head, new, set(range(1, 6)))}</section>
+<p class=dim>Four locks: a good place, orders on its side, and the other side trapped or time on its side. Wall test: at a price that matters, heavy orders ran into a large waiting order, it stayed, and price did not get through; the trade goes away from it.</p>
+<h2>What happened to the walls</h2><section>{_table(['', 'Large orders seen waiting', 'Price came to them', 'Held', 'Pulled', 'Eaten'], book, set(range(1, 6)))}</section>
+<p class=dim>A wall is at least {TIMES:g} times what usually waits beside it. One that held can still be pulled or eaten later.</p>
+{f'<h2>Do calls and puts agree?</h2><section><ul>{pairs}</ul></section>' if pairs else ''}
 <h2>Skill or luck?</h2><section>{_table(['', 'Signals', 'Signal', 'Coin flip', 'Beat the other side', 'Score'], flips, set(range(1, 6)))}</section>
 <p class=dim>In stop distances, before costs. The coin flip is the average of buying and selling at the same moment with the same exits. A score above 2 is rarely luck.</p>
 <h2>The 90% version</h2><section>{_table(['', 'Finished', 'Won', 'Needed to break even', 'Hit the far stop', 'Open at the end', 'Result'], nears, set(range(1, 7)))}</section>
 <p class=dim>The same signals with a near target and a stop {ideas.NEAR:g} times as far. It wins about 9 times in 10 even without any skill, and one loss takes back about nine wins. Not part of the account.</p>
 <h2>Tests that try to break it</h2><section><ul>{''.join(f'<li>{_h(x)}</li>' for x in robust)}</ul></section>
-<h2>All trades of the new idea</h2><section>{_table(['In', 'Out', 'Market', 'Setup', 'Contract', 'Lots', 'Price in', 'Price out', 'Closed by', 'Why', 'Result'], trades, {5, 6, 7, 10}) if trades else '<p class=dim>None.</p>'}</section>
+<h2>All trades of these setups</h2><section>{_table(['In', 'Out', 'Market', 'Setup', 'Contract', 'Lots', 'Price in', 'Price out', 'Closed by', 'Why', 'Result'], trades, {5, 6, 7, 10}) if trades else '<p class=dim>None.</p>'}</section>
 {f'<h2>Signals not taken</h2><section><ul>{skipped}</ul></section>' if skipped else ''}
-<h2>The older setups, followed only</h2><section>{_table(head, olds, set(range(1, 6))) if olds else '<p class=dim>None finished.</p>'}</section>
+<h2>The other setups, followed only</h2><section>{_table(head, olds, set(range(1, 6))) if olds else '<p class=dim>None finished.</p>'}</section>
 {f'<h2>Did the three changes help?</h2><section><ul>{three}</ul></section>' if three else ''}
 {charts}
 <p class=dim>How closely the markets moved together: {_h(link)}. Risk in all open trades together is kept under {rs(b.cfg.risk_together, False)}, with markets that move together counted as one.</p>
@@ -161,7 +171,7 @@ def markdown_all(s: dict, over: bool) -> str:
     names = s["names"]
     one = lambda n, g: f"| {n} | {g['trades']} | {g['won']} | {rs(g['gross'])} | {rs(g['costs'], False)} | {rs(g['net'])} |"  # noqa: E731
     lines = [f"# {', '.join(names.values())}: {'result of the live paper test' if over else 'live paper test, still running'}", "", f"{ist(s['began'])} to {ist(s['ended'])}, India time. Paper money only.", ""]
-    lines += [f"- {x}" for x in s["verdict"]] + ["", "| The new idea | Trades | Won | Before costs | Costs | Result |", "|---|---:|---:|---:|---:|---:|"] + [one(names[k], m["setups"]["locks"]["live"]) for k, m in s["markets"].items()]
+    lines += [f"- {x}" for x in s["verdict"]] + ["", "| Setup | Trades | Won | Before costs | Costs | Result |", "|---|---:|---:|---:|---:|---:|"] + [one(f"{SETUPS[x]}, {names[k]}", m["setups"][x]["live"]) for x in s["counted"] for k, m in s["markets"].items()]
     done = sorted((t for t in s["trades"] if t["counts"] and t["entry_ts"]), key=lambda t: -t["entry_ts"])
     if done:
         lines += ["", "| In | Out | Market | Contract | Closed by | Result |", "|---|---|---|---|---|---:|"] + [f"| {ist(t['entry_ts'], '%H:%M')} | {ist(t['exit_ts'], '%H:%M')} | {names[t['market']]} | {t['symbol']} | {t['reason']} | {rs(t['net'])} |" for t in done]
