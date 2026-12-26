@@ -241,6 +241,37 @@ def awake(seconds: float) -> subprocess.Popen | None:
     return None
 
 
+async def _raw(seconds: float) -> int:
+    """What Delta really sends, word for word: the number of messages of each kind and the first two of each."""
+    import websockets
+
+    try:
+        r = feeds.get(f"{feeds.REST}/v2/trades/{feeds.PERP}")["result"]
+        print(f"REST: {len(r)} latest trades, for example {json.dumps(r[:2])}")
+    except ConnectionError as x:
+        print("REST trades:", x)
+    n: dict[str, int] = {}
+    async with websockets.connect(feeds.SOCKET, max_size=2 ** 24, close_timeout=2) as w:
+        for h in feeds.delta_hello([]):
+            print("sent", json.dumps(h))
+            await w.send(json.dumps(h))
+        end = time.time() + seconds
+        while time.time() < end:
+            try:
+                m = await asyncio.wait_for(w.recv(), 5)
+            except TimeoutError:
+                continue
+            try:
+                k = str(json.loads(m).get("type"))
+            except (ValueError, AttributeError):
+                k = "not an object"
+            n[k] = n.get(k, 0) + 1
+            if n[k] <= 2:
+                print(k, "->", str(m)[:900])
+    print(n)
+    return 0
+
+
 async def _check(seconds: float) -> int:
     got: dict[str, list] = {}
     st = feeds.Status()
@@ -298,6 +329,7 @@ def main(argv: list[str] | None = None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     c = sub.add_parser("check", help="try every live feed for half a minute")
     c.add_argument("--seconds", type=float, default=30)
+    c.add_argument("--raw", action="store_true", help="show Delta's messages word for word")
     r = sub.add_parser("run", help="the live test")
     r.add_argument("--hours", type=float, default=12)
     r.add_argument("--port", type=int, default=8060)
@@ -314,7 +346,7 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
     cfg = Settings.load(a.settings)
     if a.cmd == "check":
-        return asyncio.run(_check(a.seconds))
+        return asyncio.run(_raw(a.seconds) if a.raw else _check(a.seconds))
     if a.cmd == "demo":
         from .sim import play
         folder = Path(cfg.data_dir) / "demo"
