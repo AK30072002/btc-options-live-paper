@@ -12,7 +12,7 @@ from math import floor
 
 from .market import Depth, Trade
 
-TIMES = 5.0          # a wall is this many times what usually waits in a step of the same width
+TIMES = 4.0          # a wall is this many times what usually waits in a step of the same width
 STAYS = 15.0         # seconds it must have been there before price came to it
 HEAVY = 0.30         # this share of the wall must have been traded into it
 LEFT = 0.50          # and this share must still be there
@@ -35,10 +35,12 @@ class Wall:
     end: str = ""            # pulled or eaten
     over: float = 0.0        # when it was gone; late trades may still explain it for a moment
     lost: float = 0.0        # how much was gone then
+    lasted: bool = False
 
     @property
-    def near(self) -> float:
-        return self.high if self.side > 0 else self.low
+    def key(self) -> float:
+        """A number for this wall, so that it is traded once."""
+        return round(self.seen, 1) + (0.05 if self.venue == "delta" else 0.0)
 
 
 @dataclass(slots=True)
@@ -73,7 +75,7 @@ class Eye:
     def __init__(self, venue: str, tick: float = 0.0):
         self.venue, self.tick, self.book = venue, tick, Ladder()
         self.walls: list[Wall] = []
-        self.count = dict(seen=0, met=0, held=0, pulled=0, eaten=0)
+        self.count = dict(seen=0, away=0, met=0, held=0, pulled=0, eaten=0)
         self.mid = 0.0
         self.usual: dict[int, float] = {}               # what usually waits in one step, slowly renewed
         self.ended: deque[Wall] = deque(maxlen=50)
@@ -101,6 +103,7 @@ class Eye:
         bid, ask = q
         self.mid = mid = (bid + ask) / 2
         width = max(self.tick, round(mid * 1e-4 / self.tick) * self.tick)
+        reach = max(reach, 15 * width)
         for side, rows in ((1, self.book.bids), (-1, self.book.asks)):
             bins: dict[int, float] = {}
             for p, n in rows.items():
@@ -122,12 +125,14 @@ class Eye:
                 if (hi if side > 0 else -lo) >= (bid if side > 0 else -ask):       # price is already in it: not something waiting ahead
                     continue
                 self.walls.append(Wall(self.venue, side, lo, hi, now, n, n, n / u))
-                self.count["seen"] += 1
 
     def _follow(self, now: float, side: int, rows: dict[float, float], bid: float, ask: float) -> None:
         for w in [w for w in self.walls if w.side == side]:
             w.size = sum(n for p, n in rows.items() if w.low - self.tick / 2 <= p <= w.high + self.tick / 2)
             w.peak = max(w.peak, w.size)
+            if not w.lasted and not w.over and now - w.seen >= STAYS:
+                w.lasted = True
+                self.count["seen"] += 1
             if not w.met and (bid <= w.high if side > 0 else ask >= w.low):
                 w.met = now
             through = ask <= w.low if side > 0 else bid >= w.high
@@ -144,6 +149,8 @@ class Eye:
                     self.count["met"] += not w.held
                     self.count[w.end] += 1
                     self.ended.append(w)
+                elif w.lasted:
+                    self.count["away"] += 1
             elif w.met and not w.held and w.met - w.seen >= STAYS and now - w.met >= 5 and w.hit >= HEAVY * w.peak and w.size >= LEFT * w.peak:
                 w.held = now
                 self.count["held"] += 1
@@ -161,4 +168,28 @@ class Seen:
 
 
 def standing(eyes: list[Eye], price: float) -> list[Seen]:
-    return [Seen(w, w.low * price / e.mid, w.high * price / e.mid, w.size * e.mid) for e in eyes if e.mid for w in e.walls if not w.over]
+    return [Seen(w, w.low * price / e.mid, w.high * price / e.mid, w.size * e.mid) for e in eyes if e.mid for w in e.walls if w.lasted and not w.over]
+
+
+@dataclass(frozen=True, slots=True)
+class Stuck:
+    """Heavy orders one way, and price that did not go with them: somebody took them all, with orders that the book need not show."""
+
+    side: int              # +1 sellers are stuck, so the trade is up
+    edge: float            # the lowest (or highest) price they reached
+    seen: float
+    push: float            # net orders, in what usually trades in that time
+    seconds: float
+
+
+def stuck(prices: list[tuple[float, float]], now: float, push: float | None, seconds: float, atr: float, effect: tuple[float, float] | None) -> Stuck | None:
+    """effect: how far a minute of usual size, all one way, moves price in average ranges, and how much that varies."""
+    p = [(t, x) for t, x in prices if t >= now - seconds]
+    if not push or effect is None or atr <= 0 or len(p) < 0.6 * seconds or abs(push) < 0.6:
+        return None
+    side, n = -1 if push > 0 else 1, seconds / 60
+    moved, (b, s) = side * (p[-1][1] - p[0][1]) / atr, effect
+    if moved < -0.1 or s <= 0 or moved - b * push * side * n < s * n ** 0.5:
+        return None
+    x = [v for _, v in p]
+    return Stuck(side, min(x) if side > 0 else max(x), now, push, seconds)

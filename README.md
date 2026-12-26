@@ -38,9 +38,10 @@ It uses as many hours of the account's included GitHub time as the test lasts. I
 2. Updates the candles of 1, 5 and 15 minutes, 1 hour and 4 hours, including the one still forming.
 3. Works out the order push: dollars bought in a hurry minus dollars sold in a hurry, against the usual trade.
 4. Works out the live odds of the next move from eight pieces of evidence. The weights start from 45 days of history and change with every live result.
-5. Asks the new idea, four locks, and four older setups: day trend, order flow, large orders, and failed breakout.
-6. For a signal, prices the options and takes the one with the best average result for its risk. A trade whose costs are too large for its target is skipped.
-7. One second later, puts a paper order between bid and ask and waits up to 60 seconds. It counts as bought only if the asking price comes down to it or sellers really trade at that price. If not, there is no trade.
+5. Follows the complete order books of Delta and Bybit, and what happens to large waiting orders.
+6. Asks the two setups of the account, four locks and the wall test, and four older ones: day trend, order flow, large orders, and failed breakout.
+7. For a signal, checks that calls and puts agree on the price, prices the options and takes the one with the best average result for its risk. A trade whose costs are too large for its target is skipped.
+8. One second later, puts a paper order between bid and ask and waits up to 60 seconds. It counts as bought only if the asking price comes down to it or sellers really trade at that price. If not, there is no trade.
 
 The same rules also run on finished 5-minute candles, without touching the account, so that the report can compare the two.
 
@@ -60,9 +61,9 @@ The same rules also run on finished 5-minute candles, without touching the accou
 
 Change them in `config/settings.toml`.
 
-## The new idea: four locks
+## First setup of the account: four locks
 
-Built from eight reels and our own live order flow. Only these trades count in the account; the older setups are followed beside it.
+Built from eight reels and our own live order flow.
 
 | Lock | Open when |
 |---|---|
@@ -73,6 +74,24 @@ Built from eight reels and our own live order flow. Only these trades count in t
 
 Place and orders must both be open, and at least one of the other two. Gold and silver move together, so their risk is counted as one.
 
+## Second setup of the account: the wall test
+
+Built from three more reels: the liquidity heatmap, "a level, heavy orders into it, price doesn't move", and put-call parity.
+
+1. Price is at a level that matters: yesterday's or today's value area, the last hour's high or low, an older zone of large orders, or one of the three largest option strikes.
+2. Heavy orders run into it: at least 0.6 times what usually trades in that minute or two, all one way.
+3. Price does not follow. Either a visible wall took the orders and still stands, or somebody took them unseen.
+4. The pushing stops, and the trade goes the other way. The stop is behind the level, the target at the next level.
+5. If the wall is pulled or eaten while price is still near, the trade is closed, or the order taken back. Staying is followed on paper beside it.
+
+A wall is at least four times what usually waits beside it, and it must have been there for 15 seconds. In a recording of 27 December most large orders on both exchanges vanished within a minute, untouched, so size alone means little.
+
+An option is not bought if it breaks ranks with the others: call minus put plus strike must be the same for every strike.
+
+## Both setups
+
+The target must be worth the trip, at least five times the costs, and within reach, at most 1.2 times what the forecast expects of three hours. The trades of 26 December aimed twice as far.
+
 Every signal is also followed three more ways: as a **coin flip** at the same moment, with a **near target** that wins about nine times in ten, and on **finished candles**. The report compares them.
 
 ## Is a new rule better than the old one?
@@ -81,11 +100,11 @@ Three things are followed on paper beside the account, and the report compares t
 
 - orders that did not fill, as if they had paid the asking price
 - trades skipped for their costs, as if they had been taken
-- order-flow trades closed early because the orders turned round, as if they had been kept
+- trades closed early because the orders turned round or the wall was gone, as if they had been kept
 
 ## What one session can and cannot show
 
-Twelve hours give a few dozen trades. That is enough to see whether everything works live, what the costs are, and whether live candles did better than finished ones that day. It is not enough to prove a win rate. On made-up prices with nothing to find, four rehearsals with the first rules lost between ₹476 and ₹3,858, mostly to costs.
+Twelve hours give a few dozen trades. That is enough to see whether everything works live, what the costs are, and whether live candles did better than finished ones that day. It is not enough to prove a win rate. On made-up prices with nothing to find, four rehearsals of 15 hours with the present rules lost between ₹330 and ₹4,572, mostly to costs.
 
 This is a test system, not financial advice.
 

@@ -8,5 +8,5 @@ bench_after = 30
 wait = 60
 # A trade is skipped if its costs, there and back, are more than this share of the setup's own target.
 max_cost = 0.20
-# Leave an order-flow trade when the orders on all exchanges and in futures both turn round.
+# Leave an order-flow trade when the orders on all exchanges and in futures both turn round, and a wall test when its wall is gone.
 early_exit = true

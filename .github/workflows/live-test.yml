@@ -1,4 +1,4 @@
-# The 12-hour paper test on GitHub's computers. Public prices only: no login, no keys, no orders.
+# The live paper test on GitHub's computers. Public prices only: no login, no keys, no orders.
 name: Live paper test
 
 on:
@@ -8,6 +8,37 @@ on:
         description: How many hours
         default: "12"
       close:
+        description: Only write down the test with this number, if its time is over
+        default: ""
+      only_check:
+        description: Only look at what the exchanges send
+        type: boolean
+        default: false
+
+permissions:
+  contents: write        # to put the report in the branch "results"
+
+concurrency:
+  group: live-test-${{ inputs.only_check }}
+
+env:
+  HOURS: ${{ inputs.hours }}
+  TAG: ${{ github.run_id }}
+
+jobs:
+  check:
+    name: Do the exchanges answer?
+    if: ${{ inputs.close == '' }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -m venv .venv && .venv/bin/pip install -q .
+      - run: .venv/bin/btc check --seconds 40
+      - if: inputs.only_check
+        run: .venv/bin/btc check --markets
+
+  close:
         description: Only write down the test with this number, if its time is over
         default: ""
       only_check:
@@ -68,7 +99,7 @@ jobs:
       max-parallel: 1      # one after the other: GitHub ends a job after 6 hours
       fail-fast: false
       matrix:
-        part: [1, 2, 3, 4] # three parts of 4 hours, and a spare in case one breaks off
+        part: [1, 2, 3, 4, 5] # parts of 4 hours, and a spare in case one breaks off
     steps:
       - uses: actions/checkout@v4
       - run: python3 -m venv .venv && .venv/bin/pip install -q .

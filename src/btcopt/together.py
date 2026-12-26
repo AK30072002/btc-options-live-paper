@@ -132,7 +132,7 @@ def page_all(b: Book, s: dict) -> str:
     three = "".join(f"<li>{_h(names[k])}: {_h(x)}</li>" for k, m in s["markets"].items() for x in _said(m["changes"]))
     trades = [[ist(p.entry_ts, "%H:%M"), ist(p.exit_ts, "%H:%M"), names[k], f"{SETUPS[p.setup]}{'' if p.counts else ' <span class=dim>(followed)</span>'}", _h(p.symbol), p.lots, f"${p.shown(p.buy):,.2f}", f"${p.shown(p.sell):,.2f}", _h(p.reason),
                _h(p.why), _tone(p.net)] for k, e in b.engines.items() for p in sorted(e.desk.results("live"), key=lambda p: p.entry_ts) if e.desk._in_account(p.setup)]
-    book = [[f"{names[k]}, {'Delta' if v == 'delta' else 'Bybit'}", *(f"{c[x]:,}" for x in ("seen", "met", "held", "pulled", "eaten"))] for k, w in s["walls"].items() for v, c in w.items()]
+    book = [[f"{names[k]}, {'Delta' if v == 'delta' else 'Bybit'}", *(f"{c[x]:,}" for x in ("seen", "away", "met", "held", "pulled", "eaten"))] for k, w in s["walls"].items() for v, c in w.items()]
     pairs = "".join(f"<li>{_h(names[k])}: {q['rows']:,} pairs of a call and a put were compared. {q['odd']:,} broke ranks by more than their own bid-ask gaps, the furthest by ${q['worst']:,.1f}. An option that looks too dear this way is not bought.</li>" for k, q in s["pairs"].items() if q["rows"])
     charts = ""
     for k, e in b.engines.items():
@@ -149,8 +149,8 @@ def page_all(b: Book, s: dict) -> str:
 <h1>{title}</h1><p class=dim>{ist(s['began'])} to {ist(s['ended'])}, India time. Live prices, paper money only.</p>
 <p class="big {'pos' if a['net'] > 0 else 'neg' if a['net'] < 0 else ''}">{rs(a['net'])}</p><ul>{''.join(f'<li>{_h(x)}</li>' for x in s['verdict'])}</ul>
 <h2>The setups that count</h2><section>{_table(head, new, set(range(1, 6)))}</section>
-<p class=dim>Four locks: a good place, orders on its side, and the other side trapped or time on its side. Wall test: at a price that matters, heavy orders ran into a large waiting order, it stayed, and price did not get through; the trade goes away from it.</p>
-<h2>What happened to the walls</h2><section>{_table(['', 'Large orders seen waiting', 'Price came to them', 'Held', 'Pulled', 'Eaten'], book, set(range(1, 6)))}</section>
+<p class=dim>Four locks: a good place, orders on its side, and the other side trapped or time on its side. Wall test: heavy orders ran into a price that matters and price did not follow, because a large waiting order (seen or unseen) took them; the trade goes the other way.</p>
+<h2>What happened to the walls</h2><section>{_table(['', 'Large orders that waited 15 s', 'Gone before price came', 'Price came to them', 'Held', 'Pulled', 'Eaten'], book, set(range(1, 7)))}</section>
 <p class=dim>A wall is at least {TIMES:g} times what usually waits beside it. One that held can still be pulled or eaten later.</p>
 {f'<h2>Do calls and puts agree?</h2><section><ul>{pairs}</ul></section>' if pairs else ''}
 <h2>Skill or luck?</h2><section>{_table(['', 'Signals', 'Signal', 'Coin flip', 'Beat the other side', 'Score'], flips, set(range(1, 6)))}</section>

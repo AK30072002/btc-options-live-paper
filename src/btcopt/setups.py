@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from .market import Candle, Zone
 from .odds import NAMES
 from .options import push_from
-from .walls import Seen
+from .walls import Seen, Stuck
 
 SETUPS = {"locks": "Four locks", "wall": "Wall test", "day_trend": "Day trend", "order_flow": "Order flow", "block": "Large orders", "sweep": "Failed breakout"}
 
@@ -43,6 +43,8 @@ class Moment:
     marks: list[tuple[float, str]] = field(default_factory=list)      # prices that matter, and what they are
     now15: float | None = None                            # net orders of the last 15 seconds
     cost: float = 0.0                                     # there and back, in price
+    reach: float = float("inf")                           # how far price usually moves in three hours, from the forecast
+    stuck: Stuck | None = None                            # heavy orders that did not move price
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,6 +64,15 @@ def _risk(m: Moment, side: int, level: float, most: float) -> float | None:
     """Distance to a stop just behind a level, if that is a sensible distance."""
     d = side * (m.price - level) + 0.1 * m.atr
     return d if 0.8 * m.atr <= d <= most * m.atr else None
+
+
+def aim(m: Moment, risk: float, ahead: list[float], side: int, usual: float) -> float | None:
+    """Distance to the nearest price that matters and that is worth the trip: at least 1.5 times the risk and five times the costs, and no further
+    than price often gets in three hours. (On 26 December both trades aimed at more than twice that, and neither came near.)"""
+    least, most = max(1.5 * risk, 5 * m.cost), min(4 * risk, 1.2 * m.reach)
+    if least > most:
+        return None
+    return min((d for p in ahead if least <= (d := side * (p - m.price)) <= most), default=max(least, min(most, usual * risk)))
 
 
 def day_trend(m: Moment) -> Signal | None:
@@ -149,35 +160,35 @@ def locks(m: Moment) -> Signal | None:
         if n < 3 or (best and best.locks >= n):
             continue
         stop = max(1.2 * a, min(4 * a, side * (m.price - edge) + 0.15 * a))
-        goals = [x for x in ((swing,) if swing else (m.levels[1], m.levels[2] if side > 0 else m.levels[0]) if m.levels else ()) if side * (x - m.price) >= 1.5 * stop]
-        target = min(side * (x - m.price) for x in goals) if goals else 2 * stop
+        target = aim(m, stop, [p for p, _ in m.marks] + [swing] * bool(swing), side, 2.0)
+        if target is None:
+            continue
         why = [what, f"orders {m.push1:+.2f}"] + (["the other side is trapped"] if trapped else []) + (["the last move is tired" if m.tired == side else "trend agrees"] if timing else [])
-        best = Signal("locks", side, m.price - side * stop, m.price + side * min(target, 4 * stop), 3 * 3600, push_from(m.p_up if side > 0 else 1 - m.p_up, a), "; ".join(why), float(hash((name, int(m.now // 5400))) % 10 ** 9), n)
+        best = Signal("locks", side, m.price - side * stop, m.price + side * target, 3 * 3600, push_from(m.p_up if side > 0 else 1 - m.p_up, a), "; ".join(why), float(hash((name, int(m.now // 5400))) % 10 ** 9), n)
     return best
 
 
 def wall(m: Moment) -> Signal | None:
-    """Heavy orders ran into a wall at a price that matters, the wall stayed, and price did not get through. The trade goes away from the wall,
-    because those who ran into it are stuck. If the wall is pulled or eaten later, the reason for the trade is gone too."""
-    a, best = m.atr, None
+    """A price that matters, heavy orders into it, and price that does not move. Either a wall in the order book took them and is still there, or somebody
+    took them unseen. The trade goes the other way, because those who ran into it are stuck. If the wall is pulled or eaten later, the reason is gone too."""
+    a, found = m.atr, []
+    if (m.now15 or 0) and m.stuck and m.stuck.side * m.now15 >= -0.1 and m.now - m.stuck.seen <= 180:
+        k = m.stuck
+        found.append((k.side, k.edge, k.edge, abs(k.push), f"orders worth {abs(k.push):.1f} times the usual {'sold' if k.side > 0 else 'bought'} into {{}} in {k.seconds:.0f} seconds, and price did not follow", round(k.edge / max(a, 1e-9), 1)))
     for s in m.walls:
         w = s.wall
-        side, near, far = w.side, s.high if w.side > 0 else s.low, s.low if w.side > 0 else s.high
-        off = side * (m.price - near)
-        if not w.held or m.now - w.held > 600 or not 0.03 * a <= off <= 0.6 * a or (m.now15 or 0) * side < -0.1:
+        if w.held and m.now - w.held <= 600 and (m.now15 or 0) * w.side >= -0.1:
+            found.append((w.side, s.low, s.high, 10 + w.times, f"wall of ${s.dollars / 1e6:,.1f} m {'under' if w.side > 0 else 'over'} the price at {{}}, {w.times:.0f} times the usual size, held against {w.hit / w.peak:.0%} of its size", w.key))
+    for side, low, high, _, why, key in sorted(found, key=lambda x: -x[3]):
+        near, far = (high, low) if side > 0 else (low, high)
+        at = min(((max(low - p, p - high, 0.0), name) for p, name in m.marks), default=None)
+        if not 0.03 * a <= side * (m.price - near) <= 0.6 * a or at is None or at[0] > 0.35 * a:
             continue
-        at = min(((max(s.low - p, p - s.high, 0.0), name, p) for p, name in m.marks), default=None)
-        if at is None or at[0] > 0.35 * a:
-            continue
-        risk = max(0.8 * a, side * (m.price - far) + 0.2 * a)
-        if risk > 3 * a or (best and best[0] >= w.times):
-            continue
-        ahead = [p for p, _ in m.marks] + [x.low if x.wall.side < 0 else x.high for x in m.walls if x.wall.side == -side]
-        goals = [d for p in ahead if max(1.5 * risk, 5 * m.cost) <= (d := side * (p - m.price)) <= 4 * risk]
-        target = min(goals) if goals else min(4 * risk, max(2.5 * risk, 5.2 * m.cost))
-        why = f"wall of ${s.dollars / 1e6:,.1f} m {'under' if side > 0 else 'over'} the price at {at[1]}, {w.times:.0f} times the usual size, held against {w.hit / w.peak:.0%} of its size"
-        best = (w.times, Signal("wall", side, m.price - side * risk, m.price + side * target, 3 * 3600, 0.0, why, round(w.seen, 1) + (0.05 if w.venue == "delta" else 0.0)), w)
-    return best[1] if best else None
+        risk = max(0.8 * a, side * (m.price - far) + 0.2 * a, 3 * m.cost)          # a stop nearer than three times the costs would lose to costs alone
+        target = aim(m, risk, [p for p, _ in m.marks] + [x.low if x.wall.side < 0 else x.high for x in m.walls if x.wall.side == -side], side, 2.5)
+        if target:
+            return Signal("wall", side, m.price - side * risk, m.price + side * target, 3 * 3600, 0.0, why.format(at[1]), key)
+    return None
 
 
 RULES = {"locks": locks, "wall": wall, "day_trend": day_trend, "order_flow": order_flow, "block": block, "sweep": sweep}

@@ -17,7 +17,7 @@ from .odds import KEYS, LiveOdds
 from .options import YEAR, Contract, both_sides, implied, parity, parse_symbol
 from .settings import Settings
 from .setups import SETUPS, Moment, Signal, Watcher
-from .walls import Eye, Wall, standing
+from .walls import Eye, Stuck, Wall, standing, stuck
 
 FRAMES = {"1m": 60, "5m": 300, "15m": 900, "1h": 3600, "4h": 14400}
 SAID = {"live": "live", "closed": "finished"}
@@ -69,6 +69,10 @@ class Engine:
         self._trapped: tuple = (None, None)        # renewed once a minute
         self.eyes = {v: Eye(v) for v in ("delta", "bybit")}      # the order books
         self.marks: list[tuple[float, str]] = []   # prices that matter, renewed once a minute
+        self.seconds: deque[tuple[float, float]] = deque(maxlen=150)       # price once a second
+        self._effect: tuple[float, float] | None = None
+        self._stuck: Stuck | None = None
+        self._reach = float("inf")
         self._wall_of: dict[int, Wall] = {}        # the wall that a trade leans on
         self.pairs = dict(checks=0, rows=0, odd=0, worst=0.0)     # calls against puts
 
@@ -264,7 +268,7 @@ class Engine:
         extra = dict(levels=self.levels, lately=(min(x[1] for x in near), max(x[0] for x in near)), pocket=ideas.pocket(seen, price, atr), tired=ideas.tired([c.close for c in seen[-24:]]),
                      absorbed=self._trapped[0], interest=self._trapped[1], walls=standing(list(self.eyes.values()), price), now15=self.board.push(now, 15), cost=self._cost(price),
                      marks=self.marks + [(max(c.high for c in before), "the last hour's high"), (min(c.low for c in before), "the last hour's low")]
-                     + [(x, "a zone of large orders") for z in self.zones[side][-4:] for x in (z.low, z.high)])
+                     + [(x, "a zone of large orders") for z in self.zones[side][-4:] if now - z.made > 600 for x in (z.low, z.high)], reach=self._reach, stuck=self._stuck)
         return Moment(now, price, atr, trends, self.vwap, self._moved(price), bar, min(c.low for c in before), max(c.high for c in before), p1, p5, e, p, self.zones[side], **extra)
 
     # -- time -----------------------------------------------------------------------------------------------------
@@ -281,6 +285,11 @@ class Engine:
         atr = self.frames["5m"].range(True)
         for v, eye in self.eyes.items():
             eye.step(now, 2 * atr, self.board.flows[v].usual(now, 60) or 0.0)
+        self.seconds.append((now, self.price))
+        for n in (60, 120):
+            self._stuck = stuck(list(self.seconds), now, self.board.push(now, n), n, atr, self._effect) or self._stuck
+        if self._stuck and self._stuck.side * (self.price - self._stuck.edge) < -0.02 * atr:
+            self._stuck = None                                 # price did go through in the end
         m = self.moment = self.look(now, True)
         if m is None or not self.board.ready(now):
             return
@@ -340,7 +349,7 @@ class Engine:
                 self.desk.turned(p, now)
 
     def _lean(self, i: int, s: Signal, m: Moment) -> None:
-        w = next((x.wall for x in m.walls if x.wall.held and round(x.wall.seen, 1) + (0.05 if x.wall.venue == "delta" else 0.0) == s.key), None)
+        w = next((x.wall for x in m.walls if x.wall.held and x.wall.key == s.key), None)
         if w:
             self._wall_of[i] = w
 
@@ -394,7 +403,9 @@ class Engine:
         a = self.frames["5m"].range(True)
         self.minutes.append((round(now), self.price, b.push(now, 60), b.push(now, 300), a, self.odds.p, self.vol.yearly(now, self.price), self.implied_vol(now), self.vwap, len(b.ready(now))))
         self._trapped = ideas.absorbed(self.minutes, a), ideas.interest(self.oi, now)
-        self.marks = self._marked(now)
+        self.marks, self._effect = self._marked(now), ideas.effect(self.minutes, a)
+        sd = self.vol.move(now, now + 3 * 3600, self.price)
+        self._reach = sd * self.price if sd else float("inf")
         if self.asset.options:
             _, x = parity(list(self.chain.values()), now)
             q = self.pairs

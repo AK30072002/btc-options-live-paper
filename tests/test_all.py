@@ -13,16 +13,17 @@ import numpy as np
 import pytest
 
 from btcopt import cli, feeds, ideas, report
-from btcopt.desk import Desk
+from btcopt.desk import GONE, Desk
 from btcopt.engine import Engine
 from btcopt.forecast import VolForecast, fit_start
-from btcopt.market import ASSETS, BTC, GOLD, SILVER, Board, Candle, Flow, Frame, Mark, Quote, Trade, Zone
+from btcopt.market import ASSETS, BTC, GOLD, SILVER, Board, Candle, Depth, Flow, Frame, Mark, Quote, Trade, Zone
 from btcopt.odds import KEYS, LiveOdds
-from btcopt.options import LOT, YEAR, Contract, best_contract, endings, fee, implied, parse_symbol, price, push_from, worth
+from btcopt.options import LOT, YEAR, Contract, best_contract, endings, fee, implied, parity, parse_symbol, price, push_from, worth
 from btcopt.settings import Settings
-from btcopt.setups import Moment, Signal, Watcher, block, day_trend, locks, order_flow, sweep
+from btcopt.setups import Moment, Signal, Watcher, block, day_trend, locks, order_flow, sweep, wall
 from btcopt.sim import Market, history, play, play_all
 from btcopt.together import Book, _twins, markdown_all
+from btcopt.walls import Eye, Seen, Stuck, Wall, stuck
 
 FEES = (0.0003, 0.035, 0.18)
 T0 = 1_798_250_400.0          # 26 December 2026, 2:00 AM UTC
@@ -418,7 +419,7 @@ def test_the_real_command_against_a_stand_in_exchange(tmp_path, monkeypatch):
     now, end = math.floor(time.time()), math.floor(time.time() / 60) * 60
     ms = {a.perp: Market(now, 3 + i, 1.0, spot, asset=a) for i, (a, spot) in enumerate(((BTC, 90_000.0), (GOLD, 3_600.0), (SILVER, 43.0)))}
     hs = {k: history(end, 46 * 1440, m.spot, m.rng, .45 if k == "BTCUSD" else .2, .2) for k, m in ms.items()}
-    lots, listed, asked = {a.perp: a.lot for a in ASSETS.values()}, {k: [] for k in ms}, []
+    lots, listed, asked, lines = {a.perp: a.lot for a in ASSETS.values()}, {k: [] for k in ms}, [], []
 
     class Rest(BaseHTTPRequestHandler):
         def do_GET(self):  # noqa: N802
@@ -458,9 +459,29 @@ def test_the_real_command_against_a_stand_in_exchange(tmp_path, monkeypatch):
     threading.Thread(target=rest.serve_forever, daemon=True).start()
     at = f"http://127.0.0.1:{rest.server_port}"
 
+    async def book(ws, s, form):
+        """A complete book, then changes. The first line on Delta loses one change after a while."""
+        lines.append(s)
+        n, lose = 100, form == "delta" and lines.count(s) == 1
+        say = lambda fresh, b, a: json.dumps(dict(type="ob_updates", sy=s, action="snapshot" if fresh else "update", seq=n, ts=int((time.time() - 40) * 1e6), b=b, a=a, cs=1) if form == "delta" else  # noqa: E731
+                                             dict(topic=f"orderbook.1000.{s}", type="snapshot" if fresh else "delta", ts=0, cts=int((time.time() - 40) * 1000), data=dict(s=s, u=n, seq=9, b=b, a=a)))
+        p, t = next(m for k, m in ms.items() if s[:3] == k[:3] or s == "XAGUSDT" and k == "SILVERUSD").spot, 0.1 if s[:3] == "BTC" else 0.01
+        await ws.send(json.dumps(dict(success=True, op="subscribe")))
+        await ws.send(say(True, [[str(round(p - t * k, 2)), "5"] for k in range(1, 80)], [[str(round(p + t * k, 2)), "5"] for k in range(1, 80)]))
+        while True:
+            n += 2 if lose and n == 110 else 1
+            await ws.send(say(False, [[str(round(p - t * 90, 2)), str(n)]], [[str(round(p + t * 80, 2)), "0"]]))
+            await asyncio.sleep(.1)
+
+    async def bybit(ws):
+        await book(ws, json.loads(await ws.recv())["args"][0].split(".")[-1], "bybit")
+
     async def delta(ws):
         await ws.recv()
-        asked.append(json.loads(await ws.recv())["payload"]["channels"])
+        ch = json.loads(await ws.recv())["payload"]["channels"]
+        if ch[0]["name"] == "ob_updates":
+            return await book(ws, ch[0]["symbols"][0], "delta")
+        asked.append(ch)
         s, n = asked[-1][1]["symbols"][0], 0
         m, first = ms[s], len(asked) == 1
         while True:
@@ -483,12 +504,12 @@ def test_the_real_command_against_a_stand_in_exchange(tmp_path, monkeypatch):
             await asyncio.sleep(.1)
 
     async def main():
-        async with websockets.serve(delta, "127.0.0.1", 0) as a, websockets.serve(binance, "127.0.0.1", 0) as b:
+        async with websockets.serve(delta, "127.0.0.1", 0) as a, websockets.serve(binance, "127.0.0.1", 0) as b, websockets.serve(bybit, "127.0.0.1", 0) as c:
             url = lambda s: f"ws://127.0.0.1:{s.sockets[0].getsockname()[1]}"  # noqa: E731
             for part in (12 / 3600, None):
                 run = cli.Run(Settings(history_days=45), tmp_path / "live", 48 / 3600, "t", part, 1 / 60)
                 run.rest = run.binance = run.okx = at
-                run.socket = url(a)
+                run.socket, run.bybit = url(a), url(c)
                 run.sources = {k: replace(x, sockets={"binance" if k != "SILVER" else "deribit": (url(b), [], feeds.binance if k != "SILVER" else partial(relabel, "deribit"), None)}, also=()) for k, x in run.sources.items()}
                 await asyncio.to_thread(run.prepare)
                 run.leave_at = time.time() + part * 3600 if part else run.leave_at
@@ -507,6 +528,7 @@ def test_the_real_command_against_a_stand_in_exchange(tmp_path, monkeypatch):
     for k, en in run.engines.items():
         assert en.start_odds.checks > 2000 and en.price and en.levels and en.levels[0] < en.levels[1] < en.levels[2] and s["markets"][k]["covered"] > .5, k
         assert len(listed[en.asset.perp]) > 40 and .8 * len(listed[en.asset.perp]) < en.board.flows["delta"].trades <= len(listed[en.asset.perp]), k
+        assert all(len(e.book.bids) > 70 and e.mid and e.tick for e in en.eyes.values()) and lines.count(en.asset.perp) >= 3, k      # one more line because a change was missed
         assert len(en.oi) > 1000 and en.board.flows["binance" if k != "SILVER" else "deribit"].trades > 80, k
     assert len(run.engines["BTC"].chain) > 40 and set(run.engines["GOLD"].chain) == {"XAUTUSD long", "XAUTUSD short"}
     assert abs(run.engines["SILVER"].levels[1] / run.engines["SILVER"].price - 1) < .05
@@ -681,7 +703,7 @@ def test_a_short_future_gains_when_the_market_falls_and_pays_its_fees():
 
 
 def test_four_locks_need_a_place_orders_and_a_reason():
-    ok = dict(levels=(89_990.0, 90_500.0, 91_000.0), lately=(89_800.0, 90_050.0), push1=.3, evidence=dict(exchanges=1, futures=1, breadth=1, frames=0), trends=(0, 0, 0), zones=[])
+    ok = dict(levels=(89_990.0, 90_500.0, 91_000.0), marks=[(90_500.0, "x"), (91_000.0, "y")], lately=(89_800.0, 90_050.0), push1=.3, evidence=dict(exchanges=1, futures=1, breadth=1, frames=0), trends=(0, 0, 0), zones=[])
     s = locks(moment(**ok, absorbed=(-4.0, 1.6)))
     assert s.side == 1 and s.locks == 3 and "trapped" in s.why and s.stop < 89_800 and s.target == 90_500
     assert locks(moment(**ok)) is None                                                                       # place and orders alone are not enough
@@ -719,3 +741,113 @@ def test_three_markets_share_one_account(tmp_path):
     assert "still running" in markdown_all(s, False)
     t = s["twins"]
     assert t["all"]["n"] == sum(x["n"] for x in t["market"].values()) == sum(x["n"] for x in t["setup"].values()) > 5
+
+
+# -- order books, walls and the call against put check ---------------------------------------------------------------
+def wall_eye(size=200.0):
+    """Bids and asks of 5 at every dollar, and one large order to sell 40 to 45 above."""
+    eye = Eye("bybit")
+    asks = [(50_000.0 + k, 5.0) for k in range(1, 200)] + [(50_042.5, size)]
+    eye.depth(Depth("bybit", T0, True, tuple((50_000.0 - k, 5.0) for k in range(1, 200)), tuple(asks)))
+    eye.step(T0 + 1, 150.0, 1000.0)
+    return eye
+
+
+def to_the_wall(eye, t):
+    """Everything under the wall is bought, so that price stands at it."""
+    eye.depth(Depth("bybit", t, False, tuple((50_000.0 + k, 5.0) for k in range(0, 40)), tuple((50_000.0 + k, 0.0) for k in range(1, 40))))
+    eye.step(t, 150.0, 1000.0)
+
+
+def test_a_wall_that_takes_heavy_orders_and_stays_has_held():
+    eye = wall_eye()
+    w, = eye.walls
+    assert (w.side, w.low, w.high) == (-1, 50_040.0, 50_044.5) and w.times == 9 and eye.count["seen"] == 0 and not w.met
+    to_the_wall(eye, T0 + 30)
+    assert w.met and not w.held
+    for k in range(10):
+        eye.trade(Trade("bybit", T0 + 31 + k, 50_042.5, 9.0, 1))
+        eye.trade(Trade("bybit", T0 + 31 + k, 50_042.5, 50.0, -1))                  # sellers in a hurry do not eat a sell order
+        eye.depth(Depth("bybit", T0 + 31 + k, False, (), ((50_042.5, 200.0 - 8 * (k + 1)),)))
+        eye.step(T0 + 31 + k, 150.0, 1000.0)
+    assert w.held and w.hit == 90 and not w.end and eye.count == dict(seen=1, away=0, met=1, held=1, pulled=0, eaten=0)
+
+
+def test_a_wall_is_pulled_or_eaten_and_late_trades_still_explain_it():
+    eye = wall_eye()
+    w, = eye.walls
+    to_the_wall(eye, T0 + 30)
+    eye.depth(Depth("bybit", T0 + 40, False, (), ((50_042.5, 0.0),)))
+    eye.step(T0 + 40, 150.0, 1000.0)
+    assert not w.end                                                                 # the trades may still be on their way
+    eye.step(T0 + 44, 150.0, 1000.0)
+    assert w.end == "pulled" and not eye.walls and eye.count["pulled"] == 1
+    eye = wall_eye()
+    w, = eye.walls
+    to_the_wall(eye, T0 + 30)
+    eye.depth(Depth("bybit", T0 + 40, False, (), ((50_042.5, 0.0),)))
+    eye.step(T0 + 40, 150.0, 1000.0)
+    eye.trade(Trade("bybit", T0 + 39.5, 50_042.5, 190.0, 1))
+    eye.step(T0 + 44, 150.0, 1000.0)
+    assert w.end == "eaten" and eye.count["eaten"] == 1
+    eye = wall_eye(size=14.0)
+    assert not eye.walls                                                              # large, but not large enough
+
+
+def test_a_missed_change_of_the_book_breaks_the_line():
+    b = feeds.Books("delta", 0.001)
+    m = dict(type="ob_updates", action="snapshot", seq=5, ts=int(T0 * 1e6), sy="BTCUSD", b=[["50000", "10"]], a=[["50001", "20"]])
+    d, = b.delta(m)
+    assert d.fresh and d.bids == ((50_000.0, 0.01),) and d.asks == ((50_001.0, 0.02),) and d.ts == pytest.approx(T0)
+    assert not b.delta({**m, "action": "update", "seq": 6})[0].fresh
+    with pytest.raises(feeds.Broken):
+        b.delta({**m, "action": "update", "seq": 8})
+    with pytest.raises(feeds.Broken):
+        feeds._safely(b.delta, json.dumps({**m, "action": "update", "seq": 9}), "x")          # until a complete book comes, nothing is believed
+
+
+def test_wall_test_needs_a_held_wall_at_a_price_that_matters():
+    w = Wall("bybit", -1, 90_020.0, 90_029.5, T0 - 120, 80.0, 60.0, 9.0, met=T0 - 40, hit=40.0, held=T0 - 20)
+    ok = dict(walls=[Seen(w, 90_020.0, 90_029.5, 5.4e6)], marks=[(90_025.0, "yesterday's most traded price"), (89_700.0, "today's value area low")], cost=20.0, now15=-.1)
+    s = wall(moment(**ok))
+    assert s.side == -1 and s.setup == "wall" and s.stop == pytest.approx(90_080) and s.target == 89_700 and "yesterday's most traded price" in s.why
+    assert wall(moment(**{**ok, "marks": [(89_700.0, "x")]})) is None and wall(moment(**{**ok, "now15": .5})) is None
+    assert wall(moment(**{**ok, "walls": [Seen(replace(w, held=0.0), 90_020.0, 90_029.5, 5.4e6)]})) is None
+    assert wall(moment(**{**ok, "marks": [(90_025.0, "x")]})).target == pytest.approx(89_800)       # no level in reach: 2.5 times the risk
+    assert wall(moment(**ok, reach=80.0)) is None                                                            # too far for three hours
+
+
+def test_the_trade_ends_when_its_wall_is_pulled_and_staying_is_followed():
+    d = Desk(replace(asking(), account="wall"))
+    s = Signal("wall", 1, 89_400.0, 91_200.0, 7200, 0.0, "x")
+    c = quoted(.45, T0)
+    p = d.decide(s, "live", T0, 90_000.0, 90_000.0, 0.004, c)
+    q = {x.symbol: x for x in c}
+    d.fill(T0 + 1, 90_000.0, q)
+    assert p.entry_ts and p.counts
+    d.turned(p, T0 + 10, GONE["pulled"])
+    d.fill(T0 + 12, 90_000.0, q)
+    assert p.reason == "the wall was pulled" and p.net < 0 and [x.mode for x in d.live] == ["held"]
+
+
+def test_calls_and_puts_must_agree():
+    c = quoted(.45, T0)
+    assert parity(c, T0)[0] == {} and parity(c, T0)[1]["rows"] > 10
+    bad = next(x for x in c if x.call and x.strike == 90_000)
+    bad.bid, bad.ask = bad.bid + 300, bad.ask + 300
+    dear, seen = parity(c, T0)
+    assert set(dear) == {bad.symbol} and dear[bad.symbol] == pytest.approx(300, abs=20) and seen["odd"] == 1
+    e = endings(T0, T0 + 7200, 300, 600, 400)
+    k = dict(chain=c, spot=90_000.0, side=1, e=e, now=T0, risk=6.0, capital=235.0, fees=(.0003, .035, .18), max_spread=.1, min_left=3600)
+    assert best_contract(**k, avoid=dear)[0].contract.symbol != bad.symbol
+
+
+def test_heavy_orders_that_do_not_move_price_are_stuck():
+    still, fell = [(T0 + k, 90_000.0 - 3 * (k % 3)) for k in range(61)], [(T0 + k, 90_000.0 - k) for k in range(61)]
+    s = stuck(still, T0 + 60, -1.2, 60, 100.0, (.4, .2))
+    assert s.side == 1 and s.edge == 89_994
+    assert stuck(fell, T0 + 60, -1.2, 60, 100.0, (.4, .2)) is None and stuck(still, T0 + 60, -.4, 60, 100.0, (.4, .2)) is None and stuck(still[-20:], T0 + 60, -1.2, 60, 100.0, (.4, .2)) is None
+    ok = dict(stuck=Stuck(1, 89_990.0, T0 - 30, -1.2, 60), marks=[(89_985.0, "yesterday's value area low"), (90_180.0, "x")], now15=.2, cost=20.0)
+    t = wall(moment(**ok))
+    assert t.side == 1 and t.target == 90_180 and "sold into yesterday's value area low" in t.why and t.stop == pytest.approx(89_920)
+    assert wall(moment(**{**ok, "now15": -.5})) is None and wall(moment(**{**ok, "marks": [(89_900.0, "x")]})) is None and wall(moment(**{**ok, "price": 90_080.0})) is None

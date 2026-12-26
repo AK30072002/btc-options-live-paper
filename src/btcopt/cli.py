@@ -11,6 +11,7 @@ import subprocess
 import sys
 import time
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from functools import partial
 from pathlib import Path
@@ -43,7 +44,7 @@ class Run:
         self.engine: Engine = next(iter(self.engines.values()))      # the first market, usually Bitcoin
         self.began = time.time()
         self.status = feeds.Status()
-        self.rest, self.socket, self.binance, self.okx = feeds.REST, feeds.SOCKET, feeds.BINANCE, feeds.OKX
+        self.rest, self.socket, self.binance, self.okx, self.bybit = feeds.REST, feeds.SOCKET, feeds.BINANCE, feeds.OKX, feeds.BYBIT
         self.sources = {k: feeds.sources(e.asset) for k, e in self.engines.items()}
         self.expiries: list[str] = []
         self.latest = "{}"         # what the live page shows
@@ -92,8 +93,10 @@ class Run:
             self.began, self.hours = old["began"], old["hours"]
             print(f"Carrying on with the test that began at {report.ist(self.began)}.")
         print("Reading recent 1-minute candles…", flush=True)
+        with ThreadPoolExecutor(2 * len(self.engines)) as pool:            # all markets at once: a hand-over then costs less time
+            got = {k: pool.submit(self.read, en.asset, self.sources[k], now) for k, en in self.engines.items()}
         for k, en in self.engines.items():
-            self.warm(en, self.sources[k], now)
+            self.warm(en, self.sources[k], *got[k].result())
         if old:
             self.restore(old)
         else:
@@ -103,8 +106,9 @@ class Run:
         if self.engine.asset.options:
             self.use_chain(*feeds.chain(self.rest))
 
-    def warm(self, en: Engine, src: feeds.Sources, now: float) -> None:
-        a, market = en.asset, None
+    def read(self, a: Asset, src: feeds.Sources, now: float) -> tuple:
+        """Delta's recent candles, those of a larger exchange, and open interest."""
+        market, interest = None, []
         recent = feeds.candles(now, 9 * 1440, self.rest, a)
         try:
             if src.binance:
@@ -113,13 +117,19 @@ class Run:
                 market = feeds.okx_candles(now, 15 * 1440, src.okx, self.okx)
         except ConnectionError as x:
             print(f"{a.name}: no candles from the larger exchange ({x}); using Delta's own.")
-        en.warm(recent, market if market is not None and len(market) else feeds.candles(now, self.cfg.history_days * 1440, self.rest, a))
-        if src.okx and market is not None and len(market):
-            en.yesterday(market)
+        larger = market is not None and len(market) > 0
         try:
-            en.interest_before(feeds.interest_before(a, now, self.rest))
+            interest = feeds.interest_before(a, now, self.rest)
         except (ConnectionError, KeyError, TypeError) as x:
             print(f"{a.name}: no history of open interest ({x})")
+        return recent, market if larger else feeds.candles(now, self.cfg.history_days * 1440, self.rest, a), larger, interest
+
+    def warm(self, en: Engine, src: feeds.Sources, recent, market, larger: bool, interest: list) -> None:
+        a = en.asset
+        en.warm(recent, market)
+        if src.okx and larger:
+            en.yesterday(market)
+        en.interest_before(interest)
         s, q, lv = en.start_odds, en.vol.quality, en.levels
         print(f"{a.name}: starting odds from {s.checks:,} past moments" + (f", right {s.right:.1%} of the time on the part kept aside" if s.right else "") +
               (f"; movement forecast error {q['forecast_error']:.3f} against {q['last_half_hour_error']:.3f}" if q else "") +
@@ -143,7 +153,7 @@ class Run:
     async def go(self, port: int | None) -> dict:
         en, again = self.engine, asyncio.Event()
         jobs = [asyncio.create_task(j) for k, x in self.engines.items() for j in feed(x.asset, self.sources[k], partial(self.on, k), partial(self.listed, k), self.status, self.rest, self.socket, self.okx,
-                                                                                            again if x.asset.options else None, lambda: self.expiries)]
+                                                                                            again if x.asset.options else None, lambda: self.expiries, self.bybit)]
         if en.asset.options:
             jobs.append(asyncio.create_task(feeds.poll_option_trades(lambda: en.desk.waiting, en.on, self.status, self.rest)))
         web = None

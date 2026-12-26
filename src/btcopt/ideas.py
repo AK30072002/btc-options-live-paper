@@ -114,6 +114,20 @@ def tired(closes: Sequence[float]) -> int:
 
 
 # -- who is trapped ----------------------------------------------------------------------------------
+def effect(rows: Sequence[tuple], atr: float) -> tuple[float, float] | None:
+    """How far a minute of orders usually moves price, in average 5-minute ranges, and the spread around that."""
+    r = [x for x in list(rows)[-181:] if x[1] and x[2] is not None]
+    if len(r) < 20 or atr <= 0:
+        return None
+    t, p, f = (np.array([x[i] for x in r], float) for i in range(3))
+    ok = np.diff(t) < 90
+    y, f = (np.diff(p) / atr)[ok], f[1:][ok]
+    if len(y) < 15:
+        return None
+    b = float(f @ y / (f @ f + 1.0))
+    return b, float((y - b * f).std())
+
+
 def absorbed(rows: Sequence[tuple], atr: float, recent: int = 15) -> tuple[float, float] | None:
     """From one row a minute (time, price, net orders of that minute): the net orders of the last 15 minutes, and how far price
     ended from where that much buying or selling usually takes it, in standard deviations. Orders -3 with +2 means that sellers were absorbed."""
