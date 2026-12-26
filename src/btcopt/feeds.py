@@ -14,7 +14,7 @@ from functools import partial
 import numpy as np
 
 from .forecast import History
-from .market import BTC, Asset, Mark, OptionTrade, Quote, Trade
+from .market import BTC, Asset, Depth, Mark, OptionTrade, Quote, Trade
 from .options import LOT, Contract, parse_symbol
 
 log = logging.getLogger("btcopt")
@@ -23,7 +23,7 @@ SOCKET = "wss://public-socket.india.delta.exchange"
 PERP = "BTCUSD"
 BINANCE = "https://data-api.binance.vision"
 OKX = "https://www.okx.com"
-Event = Trade | Quote | Mark
+Event = Trade | Quote | Mark | Depth
 
 
 def _f(x) -> float:
@@ -109,6 +109,42 @@ def kraken(m: dict) -> list[Event]:
     if m.get("channel") != "trade" or m.get("type") != "update":
         return []
     return [Trade("kraken", _when(d["timestamp"]), _f(d["price"]), _f(d["qty"]), 1 if d["side"] == "buy" else -1) for d in m["data"]]
+
+
+class Broken(ConnectionError):
+    """A change of the order book was missed, so the line is opened again for a complete one."""
+
+
+class Books:
+    """Reads the order books of one line. Every change carries a number; a missing number means that the book can no longer be trusted."""
+
+    def __init__(self, venue: str, lot: float = 1.0):
+        self.venue, self.lot, self.at = venue, lot, None
+
+    def _next(self, n: int, fresh: bool) -> None:
+        if not fresh and (self.at is None or n != self.at + 1):
+            old, self.at = self.at, None
+            raise Broken(f"order book: change {n} after {old}")
+        self.at = n
+
+    def _rows(self, x) -> tuple[tuple[float, float], ...]:
+        return tuple((_f(r[0]), _f(r[1]) * self.lot) for r in x or [])
+
+    def delta(self, m: dict) -> list[Event]:
+        if m.get("type") != "ob_updates":
+            return []
+        if m.get("action") == "error":
+            raise Broken(f"order book: {str(m.get('msg'))[:60]}")
+        fresh = m.get("action") == "snapshot"
+        self._next(int(m["seq"]), fresh)
+        return [Depth(self.venue, _when(m["ts"]), fresh, self._rows(m.get("b")), self._rows(m.get("a")))]
+
+    def bybit(self, m: dict) -> list[Event]:
+        if not str(m.get("topic", "")).startswith("orderbook."):
+            return []
+        d, fresh = m["data"], m["type"] == "snapshot"
+        self._next(int(d["u"]), fresh)
+        return [Depth(self.venue, _when(m.get("cts") or m["ts"]), fresh, self._rows(d.get("b")), self._rows(d.get("a")))]
 
 
 TRADES = {
@@ -358,9 +394,21 @@ def _safely(parse: Callable, raw, name: str) -> list[Event]:
     try:
         m = json.loads(raw)
         return parse(m) if isinstance(m, dict) else []
+    except Broken:
+        raise
     except Exception as x:  # noqa: BLE001  one odd message must not stop a 12-hour run
         log.warning("%s: message skipped: %r", name, x)
         return []
+
+
+BYBIT = "wss://stream.bybit.com/v5/public/linear"
+DEEP = {"BTC": "BTCUSDT", "GOLD": "XAUTUSDT", "SILVER": "XAGUSDT"}       # Bybit has the deepest book that all three markets share
+
+
+def book_lines(a: Asset, socket: str = SOCKET, bybit: str = BYBIT) -> list[tuple]:
+    """Name, address, first message, reader and ping of the order books of one market."""
+    return [("delta book", socket, [{"type": "enable_heartbeat"}, {"type": "subscribe", "payload": {"channels": [{"name": "ob_updates", "symbols": [a.perp]}]}}], Books("delta", a.lot).delta, None),
+            ("bybit book", bybit, [_several("orderbook.1000", DEEP[a.key])], Books("bybit").bybit, {"op": "ping"})]
 
 
 def delta_hello(expiries: list[str], perp: str = PERP) -> list[dict]:

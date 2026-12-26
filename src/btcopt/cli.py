@@ -18,7 +18,7 @@ from statistics import median
 
 from . import feeds, report
 from .engine import Engine
-from .market import ASSETS, Asset, Mark, OptionTrade, Quote, Trade
+from .market import ASSETS, Asset, Depth, Mark, OptionTrade, Quote, Trade
 from .options import parse_symbol
 from .settings import Settings
 from .together import Book, markdown_all, write_all
@@ -252,7 +252,7 @@ class Run:
         print(f"{report.ist(now, '%H:%M')}  account {report.rs(self.book.cash, False)}  " + "  ".join(parts), flush=True)
 
 
-def feed(a: Asset, src: feeds.Sources, on, listed, st: feeds.Status, rest: str, socket: str, okx: str, again=None, expiries=lambda: []) -> list:
+def feed(a: Asset, src: feeds.Sources, on, listed, st: feeds.Status, rest: str, socket: str, okx: str, again=None, expiries=lambda: [], bybit: str = feeds.BYBIT) -> list:
     """Every live line of one market."""
     tag = "" if a.options else f"{a.key} "
     jobs = [feeds.listen(f"{tag}delta", socket, [], partial(feeds.delta, perp=a.perp, lot=a.lot), None, on, st, again, lambda: feeds.delta_hello(expiries() if a.options else [], a.perp))]
@@ -266,6 +266,7 @@ def feed(a: Asset, src: feeds.Sources, on, listed, st: feeds.Status, rest: str, 
                 size = src.okx_size
             p = partial(p, size=size)
         jobs.append(feeds.listen(f"{tag}{n}", u, h, p, ping, on, st, quiet=60 if a.options else 900))
+    jobs += [feeds.listen(f"{tag}{n}", u, h, p, ping, on, st, quiet=60 if a.options else 900) for n, u, h, p, ping in feeds.book_lines(a, socket, bybit)]
     return jobs
 
 
@@ -391,6 +392,48 @@ async def _raw(seconds: float) -> int:
     return 0
 
 
+async def _books(seconds: float, markets: str, at: Path) -> int:
+    """Listens to the order books and trades for a while and keeps them in a file, so that the wall watcher can be tried on real ones."""
+    import gzip
+
+    st, n, first = feeds.Status(), {}, {}
+    at.parent.mkdir(parents=True, exist_ok=True)
+    with gzip.open(at, "wt") as f:
+        def keep(k: str, e) -> None:
+            if isinstance(e, Depth):
+                row = [k, "D", e.venue, round(e.ts, 3), int(e.fresh), e.bids, e.asks]
+                if e.fresh:
+                    b, a = [p for p, _ in e.bids], [p for p, _ in e.asks]
+                    print(f"{k} {e.venue}: complete book, {len(b)} + {len(a)} prices, {min(b)} to {max(b)} and {min(a)} to {max(a)}", flush=True)
+            elif isinstance(e, Trade):
+                row = [k, "T", e.venue, round(e.ts, 3), e.price, e.btc, e.side]
+            elif isinstance(e, Quote) and e.symbol == ASSETS[k].perp:
+                row = [k, "Q", "delta", round(e.ts, 3), e.bid, e.bid_size, e.ask, e.ask_size]
+            else:
+                return
+            key = (k, row[1], row[2])
+            n[key] = n.get(key, 0) + 1
+            first.setdefault(key, time.time() - e.ts)
+            f.write(json.dumps([round(time.time(), 3), *row]) + "\n")
+
+        jobs = []
+        for k in (x.strip() for x in markets.split(",")):
+            a = ASSETS[k]
+            jobs += feed(a, feeds.sources(a), partial(keep, k), partial(keep, k), st, feeds.REST, feeds.SOCKET, feeds.OKX)
+            if not jobs:
+                return 1
+        ts = [asyncio.create_task(j) for j in jobs]
+        await asyncio.sleep(seconds)
+        for t in ts:
+            t.cancel()
+        await asyncio.gather(*ts, return_exceptions=True)
+    for key, v in sorted(n.items()):
+        print(*key, v, f"first one {first[key]:.2f} s late")
+    print(", ".join(f"{k}: {v} ({st.drops.get(k, 0)} breaks)" for k, v in st.state.items()))
+    print(f"{at}: {at.stat().st_size / 1e6:.1f} MB")
+    return 0
+
+
 async def _check(seconds: float, markets: str) -> int:
     st, got, ok = feeds.Status(), {}, True
     cs, ev = feeds.chain()
@@ -458,6 +501,7 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("--seconds", type=float, default=30)
     c.add_argument("--markets", action="store_true", help="list the gold and silver contracts of each exchange")
     c.add_argument("--raw", action="store_true", help="show Delta's messages word for word")
+    c.add_argument("--books", metavar="FILE", help="keep the order books and trades of these seconds in a file")
     r = sub.add_parser("run", help="the live test")
     r.add_argument("--hours", type=float, default=12)
     r.add_argument("--port", type=int, default=8060)
@@ -475,6 +519,8 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
     cfg = Settings.load(a.settings)
     if a.cmd == "check":
+        if a.books:
+            return asyncio.run(_books(a.seconds, cfg.markets, Path(a.books)))
         return _markets() if a.markets else asyncio.run(_raw(a.seconds) if a.raw else _check(a.seconds, cfg.markets))
     if a.cmd == "demo":
         from .sim import play_all

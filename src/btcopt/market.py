@@ -63,6 +63,17 @@ class Quote:
 
 
 @dataclass(frozen=True, slots=True)
+class Depth:
+    """Waiting orders of one exchange: all of them (fresh), or only the prices that changed. Size 0 takes a price away."""
+
+    venue: str
+    ts: float
+    fresh: bool
+    bids: tuple[tuple[float, float], ...]      # price, and Bitcoin or ounces waiting there
+    asks: tuple[tuple[float, float], ...]
+
+
+@dataclass(frozen=True, slots=True)
 class Mark:
     symbol: str
     ts: float
