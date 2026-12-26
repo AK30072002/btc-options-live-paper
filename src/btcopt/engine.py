@@ -139,9 +139,13 @@ class Engine:
             if self.asset.options:
                 self.index = e.spot or self.index
             if e.symbol == self.asset.perp and e.oi and (not self.oi or e.ts - self.oi[-1][0] >= 30):
-                if self.oi and not 0.5 < e.oi / self.oi[-1][1] < 2:
-                    self.oi.clear()                # the history counts in another unit
-                self.oi.append((e.ts, e.oi))
+                x = e.oi
+                if self.oi and not 0.5 < x / self.oi[-1][1] < 2:
+                    x *= self.asset.lot            # live it is counted in contracts, in the history in Bitcoin or ounces
+                    if not 0.5 < x / self.oi[-1][1] < 2:
+                        self.oi.clear()
+                        x = e.oi
+                self.oi.append((e.ts, x))
             c = self._contract(e.symbol) if e.symbol != self.asset.perp else None
             if c:
                 c.iv, c.oi = e.iv, e.oi or c.oi

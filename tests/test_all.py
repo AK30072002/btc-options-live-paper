@@ -643,6 +643,15 @@ def test_absorption_needs_selling_that_does_not_move_price():
     assert abs(ideas.interest(oi, 599 * 60)) < 3.5 and ideas.interest(oi[:-1] + [(599 * 60.0, 1100.0)], 599 * 60) > 5
 
 
+def test_open_interest_in_contracts_joins_a_history_in_ounces():
+    e = Engine(Settings(), GOLD)
+    e.interest_before([(T0 - 60 * i, 10_738.0) for i in range(120, 0, -1)])
+    e.on(Mark("XAUTUSD", T0, 3628.0, None, 10_734_153.0))
+    assert len(e.oi) == 121 and e.oi[-1][1] == pytest.approx(10_734.153)
+    e.on(Mark("XAUTUSD", T0 + 40, 3628.0, None, 5.0))
+    assert len(e.oi) == 1
+
+
 def test_the_same_risk_twice_is_one_bigger_risk():
     assert ideas.fits([], 500, 1000) == 500 and ideas.fits([(500, 1), (500, 1)], 500, 1000) == 0 and ideas.fits([(700, .9)], 500, 1000) < 330 and ideas.fits([(-700, .9)], 500, 1000) == 500
     r = ideas.fits([(800, .8)], 500, 1000)
