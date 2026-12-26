@@ -30,49 +30,13 @@ jobs:
     name: Do the exchanges answer?
     if: ${{ inputs.close == '' }}
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 15
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - run: python3 -m venv .venv && .venv/bin/pip install -q .
       - run: .venv/bin/btc check --seconds 40
       - if: inputs.only_check
         run: .venv/bin/btc check --markets
-
-  close:
-        description: Only write down the test with this number, if its time is over
-        default: ""
-      only_check:
-        description: Only look at what the exchanges send
-        type: boolean
-        default: false
-
-permissions:
-  contents: write        # to put the report in the branch "results"
-
-concurrency:
-  group: live-test-${{ inputs.only_check }}
-
-env:
-  HOURS: ${{ inputs.hours }}
-  TAG: ${{ github.run_id }}
-
-jobs:
-  check:
-    name: Do the exchanges answer?
-    if: ${{ inputs.close == '' }}
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-      - run: python3 -m venv .venv && .venv/bin/pip install -q .
-      - run: .venv/bin/btc check --seconds 40
-      - if: inputs.only_check
-        run: |
-          .venv/bin/btc check --books data/books.gz --seconds 420
-          git config user.name "AJAIKRISHNA V A"
-          git config user.email "ajaikrishna15718@gmail.com"
-          t=$(printf '100644 blob %s\tbooks.gz\n' "$(git hash-object -w data/books.gz)" | git mktree)
-          git push -f origin "$(git commit-tree "$t" -m 'Seven minutes of real order books'):refs/heads/probe"
 
   close:
     name: Write down test ${{ inputs.close }}
