@@ -9,10 +9,11 @@ import numpy as np
 from .engine import Engine
 from .feeds import PERP
 from .forecast import History
-from .market import OptionTrade, Quote, Trade
+from .market import BTC, Asset, Mark, OptionTrade, Quote, Trade
 from .options import YEAR, Contract, price
 from .report import write
 from .settings import Settings
+from .together import Book, write_all
 
 SIZE = {"delta": 0.6, "binance": 2.5, "bybit": 3.0, "okx": 2.0, "deribit": 0.8, "coinbase": 1.2, "kraken": 0.5}
 
@@ -35,7 +36,8 @@ def history(end: float, minutes: int, last: float, rng, vol: float, edge: float 
 
 
 class Market:
-    def __init__(self, start: float, seed: int = 1, edge: float = 0.0, spot: float = 90_000.0, vol: float = 0.45, iv: float = 0.45):
+    def __init__(self, start: float, seed: int = 1, edge: float = 0.0, spot: float = 90_000.0, vol: float = 0.45, iv: float = 0.45, asset: Asset = BTC):
+        self.asset, self.step, self.oi = asset, asset.tick, 1e4
         self.rng, self.edge, self.vol, self.iv = np.random.default_rng(seed), edge, vol, iv
         self.now, self.spot, self.lean = start, spot, 0.0
         day = start // 86400 * 86400 + 43200
@@ -65,14 +67,16 @@ class Market:
         sd = self.vol / sqrt(YEAR)
         for part in (0.0, 0.5):
             self.spot *= exp((g.normal(0, 1) * sd + self.edge * sd * np.tanh(self.lean) * 0.35) / sqrt(2))
-            p, t = round(self.spot * 2) / 2, self.now + part
+            p, t = round(self.spot / self.step) * self.step, self.now + part
             tilt = 0.5 + 0.25 * np.tanh(self.lean) if self.edge else 0.5
-            out.append(Quote(PERP, t, p - 0.5, 1000 * tilt * g.uniform(0.6, 1.4), p + 0.5, 1000 * (1 - tilt) * g.uniform(0.6, 1.4)))
+            out.append(Quote(self.asset.perp, t, p - self.step, 1000 * tilt * g.uniform(0.6, 1.4), p + self.step, 1000 * (1 - tilt) * g.uniform(0.6, 1.4)))
         up = 0.5 + 0.2 * np.tanh(self.lean)
         burst = 6.0 if g.random() < 0.0004 or getattr(self, "_burst", 0) > self.now else 1.0
         if burst > 1 and getattr(self, "_burst", 0) <= self.now:
             self._burst = self.now + 45
-        for v, size in SIZE.items():
+        scale = 90_000 / self.spot
+        for v, _ in self.asset.venues:
+            size = SIZE.get(v, 0.5) * scale
             if g.random() < 0.6:
                 out.append(Trade(v, self.now + 0.2, p, size * burst * g.lognormal(-0.7, 0.9) / 10, 1 if g.random() < up else -1))
         return out
@@ -102,3 +106,39 @@ def play(cfg: Settings, hours: float, edge: float, seed: int, folder: Path | Non
         en.step(m.now + 0.6)
     en.finish(m.now + 1)
     return en if folder is None else write(en, folder, hours, start, m.now, demo=True)
+
+
+def play_all(cfg: Settings, hours: float, edge: float, seed: int, folder: Path | None, start: float = 1_798_250_400.0, days: int = 20) -> dict | Book:
+    """All markets of the settings together, each made up on its own."""
+    b, ms = Book(cfg), {}
+    for i, (k, en) in enumerate(b.engines.items()):
+        spot, vol = {"BTC": (90_000.0, 0.45), "GOLD": (3_600.0, 0.18), "SILVER": (43.0, 0.35)}[k]
+        m = ms[k] = Market(start, seed * 10 + i, edge, spot, vol, asset=en.asset)
+        h = history(start, days * 1440, m.spot, m.rng, m.vol, edge * 0.35)
+        tail = slice(-9 * 1440, None)
+        en.warm(History(*(getattr(h, x)[tail] for x in ("ts", "o", "h", "l", "c", "value"))), h)
+        en.index, en.ends = m.spot, start + hours * 3600
+    sellers, cs = np.random.default_rng(seed + 1000), []
+    for n in range(int(hours * 3600)):
+        for k, m in ms.items():
+            en = b.engines[k]
+            for e in m.second():
+                en.on(e)
+            if n % 30 == 0:
+                m.oi *= exp(m.rng.normal(0, 0.001))
+                en.on(Mark(en.asset.perp, m.now, m.spot, None, m.oi))
+            if en.asset.options:
+                en.index = m.spot
+                if n % 1800 == 0:
+                    cs = m.contracts()
+                if n % 5 == 0:
+                    for c in cs:
+                        if abs(c.strike / m.spot - 1) < 0.031 and c.expiry > m.now + 60:
+                            en.on(m.option_quote(c))
+                for s in en.desk.waiting:
+                    if sellers.random() < 0.01:
+                        en.on(OptionTrade(s, m.now + 0.5, en.chain[s].bid, float(np.ceil(sellers.lognormal(3.5, 1.2))), -1))
+            en.step(m.now + 0.6)
+    for en in b.engines.values():
+        en.finish(start + hours * 3600 + 1)
+    return b if folder is None else write_all(b, folder, hours, start, start + hours * 3600)

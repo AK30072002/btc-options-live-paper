@@ -7,12 +7,14 @@ import logging
 import time
 import urllib.request
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from datetime import datetime
+from functools import partial
 
 import numpy as np
 
 from .forecast import History
-from .market import Mark, OptionTrade, Quote, Trade
+from .market import BTC, Asset, Mark, OptionTrade, Quote, Trade
 from .options import LOT, Contract, parse_symbol
 
 log = logging.getLogger("btcopt")
@@ -20,6 +22,7 @@ REST = "https://api.india.delta.exchange"
 SOCKET = "wss://public-socket.india.delta.exchange"
 PERP = "BTCUSD"
 BINANCE = "https://data-api.binance.vision"
+OKX = "https://www.okx.com"
 Event = Trade | Quote | Mark
 
 
@@ -40,13 +43,13 @@ def _when(x) -> float:
     return v
 
 
-def delta(m: dict) -> list[Event]:
+def delta(m: dict, perp: str = PERP, lot: float = LOT) -> list[Event]:
     k = m.get("type", "")
     if k in ("trades", "all_trades"):
         role = m.get("r") or m.get("buyer_role")
-        if (m.get("sy") or m.get("symbol")) != PERP or role not in ("t", "m", "taker", "maker"):
+        if (m.get("sy") or m.get("symbol")) != perp or role not in ("t", "m", "taker", "maker"):
             return []
-        return [Trade("delta", _when(m.get("t") or m.get("timestamp")), _f(m.get("p") or m.get("price")), _f(m.get("s") or m.get("size")) * LOT, 1 if role[0] == "t" else -1)]
+        return [Trade("delta", _when(m.get("t") or m.get("timestamp")), _f(m.get("p") or m.get("price")), _f(m.get("s") or m.get("size")) * lot, 1 if role[0] == "t" else -1)]
     if k in ("ob_l1", "l1_orderbook"):
         return [Quote(m.get("sy") or m.get("symbol"), _when(m.get("ts") or m.get("timestamp")), _f(m.get("bp") or m.get("best_bid")), _f(m.get("bs") or m.get("bid_qty")),
                       _f(m.get("ap") or m.get("best_ask")), _f(m.get("as") or m.get("ask_qty")))]
@@ -72,6 +75,7 @@ def _old_ticker(m: dict, ts: float, spot: float) -> list[Event]:
 
 
 def binance(m: dict) -> list[Event]:
+    m = m.get("data", m)                     # several markets on one line come wrapped
     if m.get("e") != "aggTrade":
         return []
     return [Trade("binance", _when(m["T"]), _f(m["p"]), _f(m["q"]), -1 if m["m"] else 1)]      # m: the buyer was waiting, so the seller was in a hurry
@@ -83,16 +87,16 @@ def bybit(m: dict) -> list[Event]:
     return [Trade("bybit", _when(d["T"]), _f(d["p"]), _f(d["v"]), 1 if d["S"] == "Buy" else -1) for d in m["data"]]
 
 
-def okx(m: dict) -> list[Event]:
+def okx(m: dict, size: float = 0.01) -> list[Event]:
     if (m.get("arg") or {}).get("channel") != "trades" or "data" not in m:
         return []
-    return [Trade("okx", _when(d["ts"]), _f(d["px"]), _f(d["sz"]) * 0.01, 1 if d["side"] == "buy" else -1) for d in m["data"]]      # one contract is 0.01 Bitcoin
+    return [Trade("okx", _when(d["ts"]), _f(d["px"]), _f(d["sz"]) * size, 1 if d["side"] == "buy" else -1) for d in m["data"]]      # one contract is 0.01 Bitcoin
 
 
-def deribit(m: dict) -> list[Event]:
+def deribit(m: dict, dollars: bool = True) -> list[Event]:
     if m.get("method") != "subscription":
         return []
-    return [Trade("deribit", _when(d["timestamp"]), _f(d["price"]), _f(d["amount"]) / _f(d["price"]), 1 if d["direction"] == "buy" else -1) for d in m["params"]["data"]]
+    return [Trade("deribit", _when(d["timestamp"]), _f(d["price"]), _f(d["amount"]) / (_f(d["price"]) if dollars else 1), 1 if d["direction"] == "buy" else -1) for d in m["params"]["data"]]
 
 
 def coinbase(m: dict) -> list[Event]:
@@ -115,6 +119,49 @@ TRADES = {
     "coinbase": ("wss://ws-feed.exchange.coinbase.com", [{"type": "subscribe", "product_ids": ["BTC-USD"], "channels": ["matches"]}], coinbase, None),
     "kraken": ("wss://ws.kraken.com/v2", [{"method": "subscribe", "params": {"channel": "trade", "symbol": ["BTC/USD"], "snapshot": False}}], kraken, {"method": "ping"}),
 }
+
+
+# -- gold and silver ----------------------------------------------------------------------------
+@dataclass(frozen=True, slots=True)
+class Sources:
+    """Where one market's prices come from: sockets, further contracts on Delta, and candles for the start."""
+
+    sockets: dict[str, tuple] = field(default_factory=dict)
+    also: tuple[tuple[str, str, float], ...] = ()              # name, symbol and ounces per contract
+    binance: str = ""                                          # candles that say who was in a hurry
+    okx: str = ""                                              # candles for a market that trades little on Delta
+    okx_size: float = 0.01
+
+
+def _several(name: str, what: str) -> dict:
+    return {"op": "subscribe", "args": [f"{name}.{what}"]}
+
+
+def sources(asset: Asset) -> Sources:
+    if asset.key == "GOLD":
+        return Sources({
+            "binance": ("wss://data-stream.binance.vision/stream?streams=xautusdt@aggTrade/paxgusdt@aggTrade", [], binance, None),
+            "bybit": ("wss://stream.bybit.com/v5/public/linear", [_several("publicTrade", s) for s in ("XAUTUSDT", "XAUUSDT", "PAXGUSDT")], bybit, {"op": "ping"}),
+            "okx": ("wss://ws.okx.com:8443/ws/v5/public", [{"op": "subscribe", "args": [{"channel": "trades", "instId": "XAU-USDT-SWAP"}]}], okx, "ping"),
+            "deribit": ("wss://www.deribit.com/ws/api/v2", [{"jsonrpc": "2.0", "id": 1, "method": "public/subscribe", "params": {"channels": ["trades.GOLD_USDC-PERPETUAL.100ms", "trades.PAXG_USDC-PERPETUAL.100ms"]}}],
+                        partial(deribit, dollars=False), None),
+            "coinbase": ("wss://ws-feed.exchange.coinbase.com", [{"type": "subscribe", "product_ids": ["PAXG-USD"], "channels": ["matches", "heartbeat"]}], coinbase, None),
+            "kraken": ("wss://ws.kraken.com/v2", [{"method": "subscribe", "params": {"channel": "trade", "symbol": ["XAUT/USD", "PAXG/USD"], "snapshot": False}}], kraken, {"method": "ping"}),
+        }, (("paxg", "PAXGUSD", 0.001),), "XAUTUSDT", "", 0.001)
+    if asset.key == "SILVER":
+        return Sources({
+            "bybit": ("wss://stream.bybit.com/v5/public/linear", [_several("publicTrade", "XAGUSDT")], bybit, {"op": "ping"}),
+            "okx": ("wss://ws.okx.com:8443/ws/v5/public", [{"op": "subscribe", "args": [{"channel": "trades", "instId": "XAG-USDT-SWAP"}]}], okx, "ping"),
+            "deribit": ("wss://www.deribit.com/ws/api/v2", [{"jsonrpc": "2.0", "id": 1, "method": "public/subscribe", "params": {"channels": ["trades.SILVER_USDC-PERPETUAL.100ms"]}}],
+                        partial(deribit, dollars=False), None),
+        }, (("slvon", "SLVONUSD", 0.1),), "", "XAG-USDT-SWAP", 0.01)
+    return Sources(dict(TRADES), binance="BTCUSDT")
+
+
+def okx_size(inst: str, rest: str = OKX) -> float:
+    """How many ounces one OKX contract stands for."""
+    r = get(f"{rest}/api/v5/public/instruments?instType=SWAP&instId={inst}", 2)["data"][0]
+    return _f(r["ctVal"]) * (_f(r.get("ctMult")) or 1)
 
 
 # -- requests ------------------------------------------------------------------------------------
@@ -144,17 +191,17 @@ def chain(rest: str = REST) -> tuple[list[Contract], list[Event]]:
     return out, ev
 
 
-def candles(end: float, minutes: int, rest: str = REST) -> History:
+def candles(end: float, minutes: int, rest: str = REST, asset: Asset = BTC) -> History:
     """1-minute candles of the Delta perpetual, oldest first."""
     got: dict[int, tuple] = {}
     end = int(end)
     a = end - minutes * 60
     while a < end:
         b = min(end, a + 1900 * 60)
-        for r in get(f"{rest}/v2/history/candles?resolution=1m&symbol={PERP}&start={a}&end={b}")["result"] or []:
+        for r in get(f"{rest}/v2/history/candles?resolution=1m&symbol={asset.perp}&start={a}&end={b}")["result"] or []:
             got[int(r["time"])] = tuple(_f(r[k]) for k in ("open", "high", "low", "close", "volume"))
         a = b
-    return _history(got, lambda v: (v[4] * LOT * v[3], None))
+    return _history(got, lambda v: (v[4] * asset.lot * v[3], None))
 
 
 def price_at(symbol: str, ts: float, rest: str = REST) -> float | None:
@@ -164,18 +211,39 @@ def price_at(symbol: str, ts: float, rest: str = REST) -> float | None:
     return _f(max(rows, key=lambda r: int(r["time"]))["close"]) if rows else None
 
 
-def binance_candles(end: float, minutes: int, rest: str = BINANCE) -> History:
+def binance_candles(end: float, minutes: int, rest: str = BINANCE, symbol: str = "BTCUSDT") -> History:
     """1-minute candles of Binance, which also say how much of the trade was buyers in a hurry."""
     got: dict[int, tuple] = {}
     a, end = int(end - minutes * 60) * 1000, int(end) * 1000
     while a < end:
-        rows = get(f"{rest}/api/v3/klines?symbol=BTCUSDT&interval=1m&limit=1000&startTime={a}")
+        rows = get(f"{rest}/api/v3/klines?symbol={symbol}&interval=1m&limit=1000&startTime={a}")
         if not rows:
             break
         for r in rows:
             got[int(r[0]) // 1000] = (_f(r[1]), _f(r[2]), _f(r[3]), _f(r[4]), _f(r[7]), _f(r[10]))
         a = int(rows[-1][0]) + 60_000
     return _history(got, lambda v: (v[4], v[5]))
+
+
+def okx_candles(end: float, minutes: int, inst: str, rest: str = OKX) -> History:
+    """1-minute candles of OKX, 100 at a time."""
+    got: dict[int, tuple] = {}
+    at, first = int(end) * 1000, int(end - minutes * 60)
+    while at // 1000 > first:
+        rows = get(f"{rest}/api/v5/market/history-candles?instId={inst}&bar=1m&limit=100&after={at}")["data"]
+        if not rows:
+            break
+        for r in rows:
+            got[int(r[0]) // 1000] = (_f(r[1]), _f(r[2]), _f(r[3]), _f(r[4]), _f(r[7]))
+        at = int(rows[-1][0])
+        time.sleep(0.05)
+    return _history(got, lambda v: (v[4], None))
+
+
+def interest_before(asset: Asset, end: float, rest: str = REST) -> list[tuple[float, float]]:
+    """Open interest minute by minute over the last day."""
+    rows = get(f"{rest}/v2/history/candles?resolution=1m&symbol=OI:{asset.perp}&start={int(end) - 86400}&end={int(end)}")["result"] or []
+    return sorted((float(r["time"]), _f(r["close"])) for r in rows if _f(r["close"]) > 0)
 
 
 def _history(got: dict[int, tuple], money: Callable) -> History:
@@ -197,7 +265,7 @@ class Status:
 
 
 async def listen(name: str, url: str, hello: list, parse: Callable[[dict], list[Event]], ping, out: Callable[[Event], None], st: Status,
-                 resubscribe: asyncio.Event | None = None, make_hello: Callable[[], list] | None = None) -> None:
+                 resubscribe: asyncio.Event | None = None, make_hello: Callable[[], list] | None = None, quiet: float = 60) -> None:
     """Keeps one connection alive for ever. A quiet or broken line is dropped and opened again."""
     import websockets
 
@@ -207,7 +275,7 @@ async def listen(name: str, url: str, hello: list, parse: Callable[[dict], list[
             async with websockets.connect(url, open_timeout=20, max_size=2 ** 24, ping_interval=20, ping_timeout=20) as w:
                 for h in (make_hello() if make_hello else hello):
                     await w.send(json.dumps(h))
-                st.state[name], asked = "connected", time.time()
+                st.state[name], asked, heard = "connected", time.time(), time.time()
                 while True:
                     if resubscribe is not None and resubscribe.is_set():
                         resubscribe.clear()
@@ -216,7 +284,13 @@ async def listen(name: str, url: str, hello: list, parse: Callable[[dict], list[
                     if ping and time.time() - asked > 20:
                         asked = time.time()
                         await w.send(ping if isinstance(ping, str) else json.dumps(ping))
-                    raw = await asyncio.wait_for(w.recv(), 60)
+                    try:
+                        raw = await asyncio.wait_for(w.recv(), 15)
+                    except TimeoutError:
+                        if time.time() - heard > quiet:
+                            raise
+                        continue                 # a quiet market; the line itself is checked by the pings below it
+                    heard = time.time()
                     st.last[name] = time.time()
                     if raw == "pong":
                         continue
@@ -243,21 +317,21 @@ def unseen(old: list[tuple], new: list[tuple]) -> list[tuple]:
     return new
 
 
-async def poll_trades(out: Callable[[Event], None], st: Status, rest: str = REST, every: float = 1.5) -> None:
+async def poll_trades(out: Callable[[Event], None], st: Status, rest: str = REST, every: float = 1.5, symbol: str = PERP, lot: float = LOT, venue: str = "delta") -> None:
     """Delta accepts a subscription to its trades but (seen on 26 December 2026) sends none, so its list of the latest 50 is read again and again."""
     old: list[tuple] | None = None
     while True:
         try:
-            rows = (await asyncio.to_thread(get, f"{rest}/v2/trades/{PERP}", 1))["result"]
+            rows = (await asyncio.to_thread(get, f"{rest}/v2/trades/{symbol}", 1))["result"]
             new = [(r["timestamp"], r["price"], r["size"], r["buyer_role"]) for r in rows]
             if old is not None:
                 for t, p, s, role in reversed(unseen(old, new)):
-                    out(Trade("delta", _when(t), _f(p), _f(s) * LOT, 1 if role == "taker" else -1))
-            old, st.state["delta trades"] = new or old, "connected"
+                    out(Trade(venue, _when(t), _f(p), _f(s) * lot, 1 if role == "taker" else -1))
+            old, st.state[f"{symbol} trades"] = new or old, "connected"
             await asyncio.sleep(every)
         except (ConnectionError, KeyError, TypeError, ValueError) as x:
-            st.state["delta trades"] = f"trying again: {str(x)[:80]}"
-            log.warning("delta trades: %s", x)
+            st.state[f"{symbol} trades"] = f"trying again: {str(x)[:80]}"
+            log.warning("%s trades: %s", symbol, x)
             await asyncio.sleep(5)
 
 
@@ -289,7 +363,7 @@ def _safely(parse: Callable, raw, name: str) -> list[Event]:
         return []
 
 
-def delta_hello(expiries: list[str]) -> list[dict]:
-    names = [PERP] + [f"BTC-{e}" for e in expiries]
+def delta_hello(expiries: list[str], perp: str = PERP) -> list[dict]:
+    names = [perp] + [f"BTC-{e}" for e in expiries]
     return [{"type": "enable_heartbeat"},
-            {"type": "subscribe", "payload": {"channels": [{"name": "trades", "symbols": [PERP]}, {"name": "ob_l1", "symbols": names}, {"name": "ticker", "symbols": names}]}}]
+            {"type": "subscribe", "payload": {"channels": [{"name": "trades", "symbols": [perp]}, {"name": "ob_l1", "symbols": names}, {"name": "ticker", "symbols": names}]}}]

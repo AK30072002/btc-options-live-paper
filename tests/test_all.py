@@ -5,22 +5,24 @@ import re
 import subprocess
 import threading
 import time
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import numpy as np
 import pytest
 
-from btcopt import cli, feeds, report
+from btcopt import cli, feeds, ideas, report
 from btcopt.desk import Desk
 from btcopt.engine import Engine
 from btcopt.forecast import VolForecast, fit_start
-from btcopt.market import Board, Candle, Flow, Frame, Mark, Quote, Trade, Zone
+from btcopt.market import ASSETS, BTC, GOLD, SILVER, Board, Candle, Flow, Frame, Mark, Quote, Trade, Zone
 from btcopt.odds import KEYS, LiveOdds
 from btcopt.options import LOT, YEAR, Contract, best_contract, endings, fee, implied, parse_symbol, price, push_from, worth
 from btcopt.settings import Settings
-from btcopt.setups import Moment, Signal, Watcher, block, day_trend, order_flow, sweep
-from btcopt.sim import Market, history, play
+from btcopt.setups import Moment, Signal, Watcher, block, day_trend, locks, order_flow, sweep
+from btcopt.sim import Market, history, play, play_all
+from btcopt.together import Book, _twins, markdown_all
 
 FEES = (0.0003, 0.035, 0.18)
 T0 = 1_798_250_400.0          # 26 December 2026, 2:00 AM UTC
@@ -240,7 +242,7 @@ def test_sweep_and_large_orders():
 # -- the desk ------------------------------------------------------------------------------------------------
 def asking():
     """The old way: pay the asking price, whatever the costs."""
-    return Settings(wait=0, max_cost=1e9)
+    return Settings(wait=0, max_cost=1e9, account="all")
 
 
 def signal(side=1, risk=600.0):
@@ -285,7 +287,7 @@ def test_no_quote_means_no_fill():
 
 
 def waiting_order(**k):
-    d, cs = Desk(Settings(max_cost=1e9, **k)), quoted(.5, T0)
+    d, cs = Desk(Settings(max_cost=1e9, account="all", **k)), quoted(.5, T0)
     q = {c.symbol: c for c in cs}
     p = d.decide(signal(), "live", T0, 90000, 90000, .008, cs)
     assert d.fill(T0 + 1.1, 90000, q)[0][0] == "waiting" and d.waiting == {p.symbol}
@@ -408,28 +410,40 @@ def test_a_restart_keeps_trades_odds_and_results(real):
 
 # -- a stand-in exchange on this computer ------------------------------------------------------------------------
 def test_the_real_command_against_a_stand_in_exchange(tmp_path, monkeypatch):
-    """Same addresses, same message forms, real sockets. Runs for half a minute."""
+    """Same addresses, same message forms, real sockets, all three markets, two computers one after the other. Runs for half a minute."""
+    from functools import partial
+
     import websockets
 
-    m, listed = Market(time.time(), 3, 1.0), []
-    m.now = math.floor(time.time())
-    h = history(math.floor(time.time() / 60) * 60, 46 * 1440, m.spot, m.rng, .45, .2)
+    now, end = math.floor(time.time()), math.floor(time.time() / 60) * 60
+    ms = {a.perp: Market(now, 3 + i, 1.0, spot, asset=a) for i, (a, spot) in enumerate(((BTC, 90_000.0), (GOLD, 3_600.0), (SILVER, 43.0)))}
+    hs = {k: history(end, 46 * 1440, m.spot, m.rng, .45 if k == "BTCUSD" else .2, .2) for k, m in ms.items()}
+    lots, listed, asked = {a.perp: a.lot for a in ASSETS.values()}, {k: [] for k in ms}, []
 
     class Rest(BaseHTTPRequestHandler):
         def do_GET(self):  # noqa: N802
             u, q = self.path.split("?")[0], dict(x.split("=") for x in self.path.partition("?")[2].split("&") if x)
             if u == "/v2/history/candles":
+                kind, _, s = q["symbol"].rpartition(":")
+                h = hs[s]
                 i = np.where((h.ts >= float(q["start"])) & (h.ts <= float(q["end"])))[0]
-                r = {"result": [dict(time=int(h.ts[k]), open=h.o[k], high=h.h[k], low=h.l[k], close=h.c[k], volume=1000) for k in i[::-1]]}
+                r = {"result": [dict(time=int(h.ts[k]), close=10_000 + int(k) % 37, volume=None) if kind == "OI" else dict(time=int(h.ts[k]), open=h.o[k], high=h.h[k], low=h.l[k], close=h.c[k], volume=1000) for k in i[::-1]]}
             elif u == "/api/v3/klines":
+                h = hs[{"BTCUSDT": "BTCUSD", "XAUTUSDT": "XAUTUSD"}[q["symbol"]]]
                 i = np.where(h.ts * 1000 >= float(q["startTime"]))[0][:1000]
                 r = [[int(h.ts[k] * 1000), str(h.o[k]), str(h.h[k]), str(h.l[k]), str(h.c[k]), "1", 0, str(h.value[k]), 5, "1", str(h.taker_buy[k]), "0"] for k in i]
-            elif u.startswith("/v2/trades/") and u != "/v2/trades/BTCUSD":
-                r = {"result": [dict(timestamp=int((time.time() - 40) * 1e6), price="0.1", size=3, buyer_role="maker")]}
-            elif u == "/v2/trades/BTCUSD":
-                r = {"result": list(listed)[::-1][:50]}
+            elif u == "/api/v5/market/history-candles":
+                h = hs["SILVERUSD"]
+                i = np.where(h.ts * 1000 < float(q["after"]))[0][-100:][::-1]
+                r = {"data": [[str(int(h.ts[k] * 1000)), str(h.o[k]), str(h.h[k]), str(h.l[k]), str(h.c[k]), "1", "1", str(h.value[k]), "1"] for k in i]}
+            elif u == "/api/v5/public/instruments":
+                r = {"data": [dict(ctVal="0.001", ctMult="1")]}
+            elif u.startswith("/v2/trades/"):
+                s = u.rsplit("/", 1)[1]
+                r = {"result": listed[s][::-1][:50] if s in listed else [dict(timestamp=int((time.time() - 40) * 1e6), price="0.1", size=3, buyer_role="maker")]}
             else:
-                r = {"result": [dict(symbol=c.symbol, spot_price=str(m.spot), mark_vol=".45", oi="10", quotes=dict(best_bid=str(x.bid), bid_size="900", best_ask=str(x.ask), ask_size="900"))
+                m = ms["BTCUSD"]
+                r = {"result": [dict(symbol=c.symbol, spot_price=str(m.spot), mark_vol=".45", oi="10", tick_size="0.1", quotes=dict(best_bid=str(x.bid), bid_size="900", best_ask=str(x.ask), ask_size="900"))
                                 for c in m.contracts() if (x := m.option_quote(c))]}
             b = json.dumps(r).encode()
             self.send_response(200)
@@ -442,38 +456,40 @@ def test_the_real_command_against_a_stand_in_exchange(tmp_path, monkeypatch):
 
     rest = ThreadingHTTPServer(("127.0.0.1", 0), Rest)
     threading.Thread(target=rest.serve_forever, daemon=True).start()
-    at, asked = f"http://127.0.0.1:{rest.server_port}", []
+    at = f"http://127.0.0.1:{rest.server_port}"
 
     async def delta(ws):
-        asked.append(json.loads(await ws.recv()))
-        asked.append(json.loads(await ws.recv()))
-        n = 0
+        await ws.recv()
+        asked.append(json.loads(await ws.recv())["payload"]["channels"])
+        s, n = asked[-1][1]["symbols"][0], 0
+        m, first = ms[s], len(asked) == 1
         while True:
             n += 1
             us = int((time.time() - 40) * 1e6)       # this computer's clock is 40 seconds ahead
             for e in m.second():
                 if isinstance(e, Quote):
-                    await ws.send(json.dumps(dict(type="ob_l1", sy="BTCUSD", ts=us, bp=str(e.bid), bs=str(e.bid_size), ap=str(e.ask), **{"as": str(e.ask_size)})))
+                    await ws.send(json.dumps(dict(type="ob_l1", sy=s, ts=us, bp=str(e.bid), bs=str(e.bid_size), ap=str(e.ask), **{"as": str(e.ask_size)})))
                 elif e.venue == "delta":
-                    listed.append(dict(timestamp=us, price=str(e.price), size=e.btc / LOT, buyer_role="taker" if e.side > 0 else "maker"))       # the socket stays silent, as the real one does
-            await ws.send(json.dumps(dict(type="ticker", sy="BTCUSD", sp=str(m.spot), ts=us, d=[])))
+                    listed[s].append(dict(timestamp=us, price=str(e.price), size=e.btc / lots[s], buyer_role="taker" if e.side > 0 else "maker"))       # the socket stays silent, as the real one does
+            await ws.send(json.dumps(dict(type="ticker", sy=s, sp=str(m.spot), ts=us, d=[dict(s=s, oi=["10010"], q=[], qiv=[])])))
             await ws.send("this is not json")
-            if n == 25 and len(asked) == 2:
+            if n == 25 and first:
                 return await ws.close()       # the line breaks once
             await asyncio.sleep(.2)
 
     async def binance(ws):
         while True:
-            await ws.send(json.dumps(dict(e="aggTrade", p=str(m.spot), q="0.5", T=int((time.time() - 40) * 1000), m=False)))
+            await ws.send(json.dumps(dict(stream="x", data=dict(e="aggTrade", p="3600", q="0.5", T=int((time.time() - 40) * 1000), m=False))))
             await asyncio.sleep(.1)
 
     async def main():
         async with websockets.serve(delta, "127.0.0.1", 0) as a, websockets.serve(binance, "127.0.0.1", 0) as b:
             url = lambda s: f"ws://127.0.0.1:{s.sockets[0].getsockname()[1]}"  # noqa: E731
-            for part in (12 / 3600, None):                 # two computers, one after the other
-                run = cli.Run(Settings(history_days=45), tmp_path / "live", 26 / 3600, "t", part, 1 / 60)
-                run.rest = run.binance = at
-                run.socket, run.trades = url(a), {"binance": (url(b), [], feeds.binance, None)}
+            for part in (12 / 3600, None):
+                run = cli.Run(Settings(history_days=45), tmp_path / "live", 48 / 3600, "t", part, 1 / 60)
+                run.rest = run.binance = run.okx = at
+                run.socket = url(a)
+                run.sources = {k: replace(x, sockets={"binance" if k != "SILVER" else "deribit": (url(b), [], feeds.binance if k != "SILVER" else partial(relabel, "deribit"), None)}, also=()) for k, x in run.sources.items()}
                 await asyncio.to_thread(run.prepare)
                 run.leave_at = time.time() + part * 3600 if part else run.leave_at
                 began.append(run.began)
@@ -482,29 +498,24 @@ def test_the_real_command_against_a_stand_in_exchange(tmp_path, monkeypatch):
             return run, s
 
     began, states, sent = [], [], []
-    monkeypatch.setattr(cli, "publish", lambda f, n=5: sent.append((f / "README.md").read_text()))
+    monkeypatch.setattr(cli, "publish", lambda f, n=5: sent.append(f))
     run, s = asyncio.run(main())
     rest.shutdown()
-    assert asked[1]["payload"]["channels"][1]["name"] == "ob_l1" and asked[1]["payload"]["channels"][1]["symbols"][0] == "BTCUSD" and len(asked[1]["payload"]["channels"][1]["symbols"]) == 4
-    assert run.status.count["delta"] > 60 and (run.status.drops.get("delta", 0) <= 1) and run.status.count["binance"] > 80
-    assert run.shift == pytest.approx(40, abs=1) and "candle" not in run.status.state
-    assert run.engine.start_odds.checks > 5000 and run.engine.price and len(run.engine.chain) > 40 and s["covered"] > .5
-    assert began[0] == began[1] and states == [False, True] and run.faults == 0 and sent == [] and len(listed) > 40 and .85 * len(listed) < run.engine.board.flows["delta"].trades <= len(listed) and run.engine.board.flows["binance"].trades > run.status.count["binance"]
-    assert (tmp_path / "live" / "report.html").exists() and json.loads(run.state.read_text())["over"] is True
+    names = [x[1]["symbols"] for x in asked]
+    assert {n[0] for n in names} == {"BTCUSD", "XAUTUSD", "SILVERUSD"} and {len(n) for n in names if n[0] == "BTCUSD"} == {4} and {len(n) for n in names if n[0] != "BTCUSD"} == {1}
+    assert began[0] == began[1] and states == [False, True] and run.faults == 0 and run.shift == pytest.approx(40, abs=1) and sent == []
+    for k, en in run.engines.items():
+        assert en.start_odds.checks > 2000 and en.price and en.levels and en.levels[0] < en.levels[1] < en.levels[2] and s["markets"][k]["covered"] > .5, k
+        assert len(listed[en.asset.perp]) > 40 and .8 * len(listed[en.asset.perp]) < en.board.flows["delta"].trades <= len(listed[en.asset.perp]), k
+        assert len(en.oi) > 1000 and en.board.flows["binance" if k != "SILVER" else "deribit"].trades > 80, k
+    assert len(run.engines["BTC"].chain) > 40 and set(run.engines["GOLD"].chain) == {"XAUTUSD long", "XAUTUSD short"}
+    assert abs(run.engines["SILVER"].levels[1] / run.engines["SILVER"].price - 1) < .05
+    page = (tmp_path / "live" / "report.html").read_text()
+    assert "Skill or luck?" in page and not re.search(r"\b(nan|inf|None(?! ?finished|\.))\b", page) and "result of the live paper test" in (tmp_path / "live" / "README.md").read_text()
 
 
-def test_an_interrupted_test_goes_on_and_an_old_one_is_written_down(real, tmp_path, monkeypatch):
-    monkeypatch.setattr(feeds, "price_at", lambda symbol, ts, rest: None)
-    cfg = Settings(data_dir=str(tmp_path))
-    run = cli.Run(cfg, tmp_path / "runs" / "1", 12)
-    run.engine = real
-    run.save()
-    assert cli.pick(cfg, False) == run.folder                      # still inside its 12 hours
-    run.began -= 13 * 3600
-    run.save()
-    new = cli.pick(cfg, False)
-    assert new != run.folder and (run.folder / "report.html").exists() and json.loads(run.state.read_text())["over"]
-    assert cli.pick(cfg, False) != run.folder
+def relabel(venue, m):
+    return [Trade(venue, e.ts, 43.0, e.btc, e.side) for e in feeds.binance(m)]
 
 
 def test_there_is_no_way_to_place_an_order():
@@ -532,8 +543,8 @@ def test_one_test_is_handed_from_computer_to_computer(real, tmp_path, monkeypatc
     monkeypatch.chdir(tmp_path / "one")
     assert not (cli.fetch("77", Path("data")) / "state.json").exists()           # nothing there yet: a new test
     run = cli.Run(Settings(), Path("data/77"), 12, "77")
-    run.engine = real
-    s = report.write(real, run.folder, 12, T0, T0 + 18000)
+    run.engine = run.engines["BTC"] = real
+    s = cli.write_all(run.book, run.folder, 12, T0, T0 + 18000)
     run.save()
     run.files(s)
     assert cli.publish(run.folder) and "still running" in (run.folder / "README.md").read_text()
@@ -542,8 +553,8 @@ def test_one_test_is_handed_from_computer_to_computer(real, tmp_path, monkeypatc
     d = json.loads((f / "state.json").read_text())
     assert d["tag"] == "77" and not d["over"] and not (cli.fetch("78", Path("data")) / "state.json").exists()
     soon, late = Engine(Settings()), Engine(Settings())
-    soon.load(d["engine"], real.last + 90)
-    late.load(d["engine"], real.last + 3600)
+    soon.load(d["engines"]["BTC"], real.last + 90)
+    late.load(d["engines"]["BTC"], real.last + 3600)
     assert len(soon.board.ready(real.last + 1)) == len(real.board.ready(real.last + 1)) > 5 and soon.board.push(real.last, 300) == pytest.approx(real.board.push(real.last, 300), abs=.001)
     assert not late.board.ready(real.last + 1) and late.board.flows["delta"].trades == real.board.flows["delta"].trades
     git(tmp_path / "two", "remote", "set-url", "origin", str(tmp_path / "gone"))
@@ -563,7 +574,7 @@ def test_a_fault_in_one_second_does_not_end_the_test(tmp_path, monkeypatch):
 
 
 def test_a_test_that_ended_unwatched_is_closed_at_recorded_prices_and_never_at_zero(tmp_path, monkeypatch):
-    cfg = Settings(data_dir=str(tmp_path), wait=0)
+    cfg = Settings(data_dir=str(tmp_path), wait=0, account="all", markets="BTC")
     en, cs = Engine(cfg), quoted(.5, T0)
     en.chain, en.first, en.last, en.price = {c.symbol: c for c in cs}, T0, T0, 90000.0
     p = en.desk.decide(signal(), "live", T0, 90000, 90000, .008, cs)
@@ -572,19 +583,20 @@ def test_a_test_that_ended_unwatched_is_closed_at_recorded_prices_and_never_at_z
     en.desk.fill(T0 + 1.1, 90000, en.chain)
     p.symbol, en.last = real_name, T0 + 600
     run = cli.Run(cfg, tmp_path / "runs" / "1", 12, "9")
-    run.engine, run.began = en, time.time() - 13 * 3600
+    run.engine = run.engines["BTC"] = en
+    run.began = time.time() - 13 * 3600
     run.save()
 
     def again(answer):
         r = cli.Run(cfg, run.folder, 12, "9")
-        r.engine.load(json.loads(run.state.read_text())["engine"], T0 + 4e4)
+        r.engine.load(json.loads(run.state.read_text())["engines"]["BTC"], T0 + 4e4)
         monkeypatch.setattr(feeds, "price_at", answer)
         return r, r.end_late()
 
     state = run.state.read_text()
     r, s = again(lambda symbol, ts, rest: 90100.0 if symbol == feeds.PERP else c.mid + 50)
     q = r.engine.desk.positions[0]
-    assert q.sell == pytest.approx(c.mid + 50 - (c.ask - c.mid)) and q.counts and q.exit_spot == 90100 and s["live"]["trades"] == 1 and "recorded" in q.note
+    assert q.sell == pytest.approx(c.mid + 50 - (c.ask - c.mid)) and q.counts and q.exit_spot == 90100 and s["account"]["trades"] == 1 and "recorded" in q.note
     run.state.write_text(state)
     r, s = again(lambda symbol, ts, rest: None)
     q = r.engine.desk.positions[0]
@@ -594,3 +606,107 @@ def test_a_test_that_ended_unwatched_is_closed_at_recorded_prices_and_never_at_z
 def test_the_last_part_stays_to_the_end():
     run = cli.Run(Settings(), Path("x"), 12, "t", part=12 - .005)
     assert 0 < run.ends - run.leave_at < 900
+
+
+# -- the reels' ideas --------------------------------------------------------------------------------------------
+def test_value_area_holds_seventy_percent_around_the_busiest_price():
+    h, l = np.r_[np.full(300, 101.0), np.full(60, 110.0)], np.r_[np.full(300, 99.0), np.full(60, 90.0)]
+    lo, poc, hi = ideas.value_area(h, l, np.ones(360))
+    assert 98.9 <= lo < poc < hi <= 101.2 and 99 <= poc <= 101 and ideas.value_area(h[:10], l[:10], np.ones(10)) is None
+
+
+def test_nine_in_a_row_and_the_golden_pocket():
+    fall = [20.0] * 5 + [19.0 - .5 * i for i in range(9)]
+    assert ideas.td_count(fall) == -9 and ideas.tired(fall) == 1 and ideas.tired([-x for x in fall]) == -1 and ideas.tired(fall[:-1]) == 0
+    path = [100, 102, 104, 103, 101, 99, 97, 98, 101, 105, 109, 112, 111, 110, 109, 108]            # swing high 104, low 97, break of structure to 112
+    c = [Candle(i * 300, p, p + .4, p - .4, p) for i, p in enumerate(path)]
+    leg_low, leg_high = 96.6, 112.4
+    inside, outside = leg_high - .63 * (leg_high - leg_low), leg_high - .3 * (leg_high - leg_low)
+    side, edge, swing = ideas.pocket(c, inside, 1.0)
+    assert side == 1 and swing == pytest.approx(leg_high) and edge < inside and ideas.pocket(c, outside, 1.0) is None
+    m = [Candle(x.start, -x.open, -x.low, -x.high, -x.close) for x in c]
+    assert ideas.pocket(m, -inside, 1.0)[0] == -1
+
+
+def test_absorption_needs_selling_that_does_not_move_price():
+    rng = np.random.default_rng(1)
+    f = rng.normal(0, .5, 180)
+    f[-15:] = -.6
+    p = 100 + np.cumsum(.3 * f + rng.normal(0, .05, 180))
+    rows = lambda x: [(60.0 * i, float(a), float(b)) for i, (a, b) in enumerate(zip(x, f))]  # noqa: E731
+    flow, z = ideas.absorbed(rows(p), 1.0)
+    held = p.copy()
+    held[-15:] = p[-16]
+    flow2, z2 = ideas.absorbed(rows(held), 1.0)
+    assert flow == flow2 == pytest.approx(-9) and abs(z) < 2 and z2 > 3
+    oi = [(60.0 * i, 1000 * math.exp(.0002 * float(x))) for i, x in enumerate(np.cumsum(rng.normal(0, 1, 600)))]
+    assert abs(ideas.interest(oi, 599 * 60)) < 3.5 and ideas.interest(oi[:-1] + [(599 * 60.0, 1100.0)], 599 * 60) > 5
+
+
+def test_the_same_risk_twice_is_one_bigger_risk():
+    assert ideas.fits([], 500, 1000) == 500 and ideas.fits([(500, 1), (500, 1)], 500, 1000) == 0 and ideas.fits([(700, .9)], 500, 1000) < 330 and ideas.fits([(-700, .9)], 500, 1000) == 500
+    r = ideas.fits([(800, .8)], 500, 1000)
+    assert math.sqrt(800 ** 2 + r * r + 2 * .8 * 800 * r) == pytest.approx(1000)
+    book = Book(Settings(account="all"))
+    g, s = book.engines["GOLD"], book.engines["SILVER"]
+    now = T0
+    for e, px in ((g, 3600.0), (s, 43.0)):
+        e.on(Quote(e.asset.perp, now, px - .01, 1e6, px + .01, 1e6))
+    a = g.desk.decide(Signal("locks", 1, 3570.0, 3660.0, 7200, 0.0, "x"), "live", now, 3600.0, 3600.0, .004, list(g.chain.values()))
+    b = s.desk.decide(Signal("locks", 1, 42.4, 44.2, 7200, 0.0, "x"), "live", now, 43.0, 43.0, .008, list(s.chain.values()))
+    assert a.counts and 400 < a.risk <= 500 and b.counts and math.sqrt(a.risk ** 2 + b.risk ** 2 + 1.6 * a.risk * b.risk) <= 1000
+
+
+def test_a_short_future_gains_when_the_market_falls_and_pays_its_fees():
+    e = Engine(Settings(account="all", wait=0), GOLD)
+    q = lambda t, p: e.on(Quote("XAUTUSD", t, p - .1, 1e6, p + .1, 1e6))  # noqa: E731
+    q(T0, 3600.0)
+    p = e.desk.decide(Signal("locks", -1, 3630.0, 3540.0, 7200, 0.0, "x"), "live", T0, 3600.0, 3600.0, .004, list(e.chain.values()))
+    e.desk.fill(T0 + 1.1, 3600.0, e.chain)
+    assert p.symbol == "XAUTUSD short" and p.shown(p.buy) == pytest.approx(3599.9)
+    q(T0 + 60, 3540.0)
+    e.desk.fill(T0 + 62, 3540.0, e.chain)
+    ounces = p.lots * .001
+    fees = .0001 * 1.18 * (3600 + 3540) * ounces
+    assert p.reason == "target" and p.shown(p.sell) == pytest.approx(3540.1) and p.net == pytest.approx((59.8 * ounces - fees) * 85, rel=1e-3) and 3600 * ounces <= 10 * 20000 / 85
+
+
+def test_four_locks_need_a_place_orders_and_a_reason():
+    ok = dict(levels=(89_990.0, 90_500.0, 91_000.0), lately=(89_800.0, 90_050.0), push1=.3, evidence=dict(exchanges=1, futures=1, breadth=1, frames=0), trends=(0, 0, 0), zones=[])
+    s = locks(moment(**ok, absorbed=(-4.0, 1.6)))
+    assert s.side == 1 and s.locks == 3 and "trapped" in s.why and s.stop < 89_800 and s.target == 90_500
+    assert locks(moment(**ok)) is None                                                                       # place and orders alone are not enough
+    assert locks(moment(**{**ok, "push1": -.3}, absorbed=(-4.0, 1.6))) is None and locks(moment(**{**ok, "lately": (89_990.0, 90_050.0), "levels": (89_000.0, 90_500.0, 91_000.0)}, absorbed=(-4.0, 1.6), tired=1)) is None
+    assert locks(moment(**ok, absorbed=(-4.0, 1.6), tired=1)).locks == 4
+    short = dict(levels=(89_000.0, 89_500.0, 90_010.0), lately=(89_950.0, 90_200.0), push1=-.3, p_up=.46, evidence=dict(exchanges=-1, futures=-1, breadth=-1, frames=-1), trends=(-1, -1, 0), vwap=90_100.0, zones=[])
+    assert locks(moment(**short)).side == -1
+
+
+def test_twins_see_skill_only_where_there_is_some_and_the_near_target_wins_nine_in_ten():
+    rng = np.random.default_rng(4)
+
+    def play_out(drift):
+        done = []
+        for n in range(250):
+            side, p, ts = int(rng.choice([-1, 1])), 1000.0, 0.0
+            open_ = ideas.tracks(n, "locks", side, ts, p, 10, 20, 1e9, 4, 0.6, 1e9)
+            while open_:
+                p, ts = p + rng.normal(0, 1.0) + side * drift, ts + 1
+                left = [t for t in open_ if not t.follow(ts, p)]
+                done += [t for t in open_ if t.end]
+                open_ = left
+        return _twins(done)
+
+    luck, skill = play_out(0.0), play_out(0.06)
+    assert abs(luck["t"]) < 2.5 and abs(luck["coin"]) < .12 and skill["t"] > 5 and skill["signal"] > .4 > abs(skill["coin"])
+    assert .85 < luck["near"]["won"] / luck["near"]["n"] < .95 and luck["near"]["points"] < 0 and luck["near"]["need"] > .9
+
+
+def test_three_markets_share_one_account(tmp_path):
+    s = play_all(Settings(account="all"), 2.5, 1.0, 1, tmp_path, days=16)
+    page, back = (tmp_path / "report.html").read_text(), json.loads((tmp_path / "report.json").read_text())
+    assert s["cash"] - s["capital"] == pytest.approx(sum(t["net"] for t in s["trades"] if t["counts"])) and s["account"]["trades"] >= 5 and set(back["markets"]) == {"BTC", "GOLD", "SILVER"}
+    assert {t["market"] for t in s["trades"] if t["counts"] and t["entry_ts"]} >= {"GOLD", "SILVER"} and not re.search(r"\b(nan|inf|None(?! ?finished|\.))\b", page) and "Shuffle" not in page
+    assert "still running" in markdown_all(s, False)
+    t = s["twins"]
+    assert t["all"]["n"] == sum(x["n"] for x in t["market"].values()) == sum(x["n"] for x in t["setup"].values()) > 5

@@ -12,14 +12,16 @@ import sys
 import time
 from collections import deque
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from statistics import median
 
 from . import feeds, report
 from .engine import Engine
-from .market import VENUES, Mark, OptionTrade, Quote, Trade
+from .market import ASSETS, Asset, Mark, OptionTrade, Quote, Trade
 from .options import parse_symbol
 from .settings import Settings
+from .together import Book, markdown_all, write_all
 
 log = logging.getLogger("btcopt")
 
@@ -33,14 +35,16 @@ class Run:
         self.leave_at = time.time() + part * 3600 if part else float("inf")
         self.over = False
         self.faults = 0
-        self.socket_trades = False    # Delta's socket has started to send trades, so its list is no longer needed
+        self.socket_trades: set[str] = set()      # markets for which Delta's socket has started to send trades, so its list is no longer needed
         folder.mkdir(parents=True, exist_ok=True)
         self.state = folder / "state.json"
-        self.engine = Engine(cfg)
+        self.book = Book(cfg)
+        self.engines = self.book.engines
+        self.engine: Engine = next(iter(self.engines.values()))      # the first market, usually Bitcoin
         self.began = time.time()
         self.status = feeds.Status()
-        self.rest, self.socket, self.trades = feeds.REST, feeds.SOCKET, dict(feeds.TRADES)
-        self.binance = feeds.BINANCE
+        self.rest, self.socket, self.binance, self.okx = feeds.REST, feeds.SOCKET, feeds.BINANCE, feeds.OKX
+        self.sources = {k: feeds.sources(e.asset) for k, e in self.engines.items()}
         self.expiries: list[str] = []
         self.latest = "{}"         # what the live page shows
         self.late: deque[float] = deque(maxlen=300)
@@ -52,19 +56,24 @@ class Run:
 
     def save(self, over: bool = False) -> None:
         tmp = self.state.with_suffix(".tmp")
-        tmp.write_text(json.dumps(dict(began=self.began, hours=self.hours, over=over, tag=self.tag, engine=self.engine.dump()), default=report._plain))
+        tmp.write_text(json.dumps(dict(began=self.began, hours=self.hours, over=over, tag=self.tag, engines=self.book.dump()), default=report._plain))
         tmp.replace(self.state)
 
-    def on(self, e: Trade | Quote | Mark) -> None:
-        if isinstance(e, Quote) and e.symbol == feeds.PERP:
+    def restore(self, old: dict, resume: float | None = None) -> None:
+        self.began, self.hours = old["began"], old["hours"]
+        self.book.load(old.get("engines") or {"BTC": old["engine"]}, resume)
+
+    def on(self, k: str, e: Trade | Quote | Mark) -> None:
+        en = self.engines[k]
+        if en is self.engine and isinstance(e, Quote) and e.symbol == en.asset.perp:
             self.late.append(time.time() - e.ts)
         elif isinstance(e, Trade) and e.venue == "delta":
-            self.socket_trades = True
-        self.engine.on(e)
+            self.socket_trades.add(k)
+        en.on(e)
 
-    def listed(self, e: Trade) -> None:
-        if not self.socket_trades:
-            self.engine.on(e)
+    def listed(self, k: str, e: Trade) -> None:
+        if k not in self.socket_trades:
+            self.engines[k].on(e)
 
     def clock(self) -> float:
         """The exchange's time. A clock on this computer that is seconds wrong would otherwise spoil every candle."""
@@ -83,22 +92,38 @@ class Run:
             self.began, self.hours = old["began"], old["hours"]
             print(f"Carrying on with the test that began at {report.ist(self.began)}.")
         print("Reading recent 1-minute candles…", flush=True)
-        recent = feeds.candles(now, 9 * 1440, self.rest)
-        try:
-            market = feeds.binance_candles(now, self.cfg.history_days * 1440, self.binance)
-        except ConnectionError as x:
-            print(f"Binance history is not available ({x}); using Delta's own candles.")
-            market = feeds.candles(now, self.cfg.history_days * 1440, self.rest)
-        self.engine.warm(recent, market)
+        for k, en in self.engines.items():
+            self.warm(en, self.sources[k], now)
         if old:
-            self.engine.load(old["engine"])
+            self.restore(old)
         else:
             self.began = time.time()
-        self.use_chain(*feeds.chain(self.rest))
-        s, q = self.engine.start_odds, self.engine.vol.quality
-        print(f"Starting odds measured on {s.checks:,} past moments" + (f"; right {s.right:.1%} of the time on the part kept aside." if s.right else "."))
-        if q:
-            print(f"Movement forecast: error {q['forecast_error']:.3f}, against {q['last_half_hour_error']:.3f} for the last half hour alone.")
+        for en in self.engines.values():
+            en.ends = self.ends
+        if self.engine.asset.options:
+            self.use_chain(*feeds.chain(self.rest))
+
+    def warm(self, en: Engine, src: feeds.Sources, now: float) -> None:
+        a, market = en.asset, None
+        recent = feeds.candles(now, 9 * 1440, self.rest, a)
+        try:
+            if src.binance:
+                market = feeds.binance_candles(now, self.cfg.history_days * 1440, self.binance, src.binance)
+            elif src.okx:
+                market = feeds.okx_candles(now, 15 * 1440, src.okx, self.okx)
+        except ConnectionError as x:
+            print(f"{a.name}: no candles from the larger exchange ({x}); using Delta's own.")
+        en.warm(recent, market if market is not None and len(market) else feeds.candles(now, self.cfg.history_days * 1440, self.rest, a))
+        if src.okx and market is not None and len(market):
+            en.yesterday(market)
+        try:
+            en.interest_before(feeds.interest_before(a, now, self.rest))
+        except (ConnectionError, KeyError, TypeError) as x:
+            print(f"{a.name}: no history of open interest ({x})")
+        s, q, lv = en.start_odds, en.vol.quality, en.levels
+        print(f"{a.name}: starting odds from {s.checks:,} past moments" + (f", right {s.right:.1%} of the time on the part kept aside" if s.right else "") +
+              (f"; movement forecast error {q['forecast_error']:.3f} against {q['last_half_hour_error']:.3f}" if q else "") +
+              (f"; yesterday's value area {lv[0]:,.2f} to {lv[2]:,.2f}, most at {lv[1]:,.2f}" if lv else "; no value area for yesterday"), flush=True)
 
     def use_chain(self, cs: list, ev: list) -> bool:
         """True if the list of expiries has changed."""
@@ -117,10 +142,10 @@ class Run:
 
     async def go(self, port: int | None) -> dict:
         en, again = self.engine, asyncio.Event()
-        jobs = [asyncio.create_task(feeds.listen("delta", self.socket, [], feeds.delta, None, self.on, self.status, again, lambda: feeds.delta_hello(self.expiries)))]
-        jobs += [asyncio.create_task(feeds.listen(n, u, h, p, ping, self.on, self.status)) for n, (u, h, p, ping) in self.trades.items()]
-        jobs.append(asyncio.create_task(feeds.poll_trades(self.listed, self.status, self.rest)))
-        jobs.append(asyncio.create_task(feeds.poll_option_trades(lambda: en.desk.waiting, en.on, self.status, self.rest)))
+        jobs = [asyncio.create_task(j) for k, x in self.engines.items() for j in feed(x.asset, self.sources[k], partial(self.on, k), partial(self.listed, k), self.status, self.rest, self.socket, self.okx,
+                                                                                            again if x.asset.options else None, lambda: self.expiries)]
+        if en.asset.options:
+            jobs.append(asyncio.create_task(feeds.poll_option_trades(lambda: en.desk.waiting, en.on, self.status, self.rest)))
         web = None
         if port:
             from .web import serve
@@ -146,13 +171,13 @@ class Run:
                 if now - told > 300:
                     told = now
                     self.tell()
-                    report.write(en, self.folder, self.hours, self.began, now)
+                    write_all(self.book, self.folder, self.hours, self.began, now)
                 if self.send and now - sent > self.send * 60 and (sending is None or sending.done()):
                     sent = now
                     self.save()
-                    self.files(report.write(en, self.folder, self.hours, self.began, now))
+                    self.files(write_all(self.book, self.folder, self.hours, self.began, now))
                     sending = asyncio.create_task(asyncio.to_thread(publish, self.folder, 1))
-                if now - asked > 600:
+                if en.asset.options and now - asked > 600:
                     asked = now
                     try:
                         if self.use_chain(*await asyncio.to_thread(feeds.chain, self.rest)):
@@ -167,29 +192,40 @@ class Run:
             if web:
                 web.shutdown()
         if time.time() < self.ends:                 # this computer's part is over, the test is not
-            s = report.write(en, self.folder, self.hours, self.began, time.time())
+            s = write_all(self.book, self.folder, self.hours, self.began, time.time())
             self.files(s)
             return s
         return self.end(self.clock())
 
     def step(self) -> None:
         """One bad moment must not end a 12-hour test, but it is written down, and a lasting fault does stop it."""
-        try:
-            self.engine.step(self.clock())
-        except Exception as x:  # noqa: BLE001
-            self.faults += 1
-            log.exception("step")
-            self.engine.log(time.time(), "error", f"{type(x).__name__}: {x}")
-            if self.faults > 50:
-                raise
+        now = self.clock()
+        for en in self.engines.values():
+            try:
+                en.step(now)
+            except Exception as x:  # noqa: BLE001
+                self.faults += 1
+                log.exception("step")
+                en.log(time.time(), "error", f"{type(x).__name__}: {x}")
+                if self.faults > 50:
+                    raise
 
     def files(self, s: dict) -> None:
-        (self.folder / "README.md").write_text(report.markdown(s, self.over), encoding="utf-8")
+        (self.folder / "README.md").write_text(markdown_all(s, self.over), encoding="utf-8")
 
     def end_late(self) -> dict:
         """The time ran out while nobody was watching. What is still open is closed at the last minute seen, at the price Delta recorded for it."""
-        en, now = self.engine, self.engine.last
-        en.price = feeds.price_at(feeds.PERP, now, self.rest) or (en.minutes[-1][1] if en.minutes else None)
+        for en in self.engines.values():
+            self._last_prices(en)
+        return self.end(max(e.last for e in self.engines.values()))
+
+    def _last_prices(self, en: Engine) -> None:
+        now, a = en.last, en.asset
+        en.price = feeds.price_at(a.perp, now, self.rest) or (en.minutes[-1][1] if en.minutes else None)
+        if not a.options:
+            if en.price and en.flip:
+                en._both(Quote(a.perp, now, en.price - a.tick, 1e9, en.price + a.tick, 1e9))
+            return
         for p in [p for p in en.desk.live if p.entry_ts]:
             c, m = parse_symbol(p.symbol), feeds.price_at(f"MARK:{p.symbol}", now, self.rest)
             if m:
@@ -197,23 +233,40 @@ class Run:
                 c.bid, c.ask, c.bid_size, c.ask_size, c.ts = max(m - half, 0.0), m + half, 1e9, 1e9, now
                 en.chain[p.symbol] = c
                 p.note = "; ".join(x for x in (p.note, "closed at the price Delta recorded") if x)
-        return self.end(now)
 
     def end(self, now: float) -> dict:
-        self.engine.finish(now)
-        s = report.write(self.engine, self.folder, self.hours, self.began, now)
+        for en in self.engines.values():
+            en.finish(min(now, en.last + 60) if en.last else now)
+        s = write_all(self.book, self.folder, self.hours, self.began, now)
         self.over = True
         self.save(over=True)
         self.files(s)
         return s
 
     def tell(self) -> None:
-        en, d = self.engine, self.engine.desk
-        up = [VENUES[v] for v in en.board.ready(time.time())]
-        px = f"{en.price:,.0f}" if en.price else "no price yet"
-        live, closed = d.results("live"), d.results("closed")
-        print(f"{report.ist(time.time(), '%H:%M')}  Bitcoin {px}  account {report.rs(d.cash, False)}  live {len(live)} trades {report.rs(sum(p.net for p in live))}, finished {len(closed)} "
-              f"{report.rs(sum(p.net for p in closed))}, open {len(d.live)}, exchanges {len(up)} of {len(VENUES)}", flush=True)
+        now, parts = time.time(), []
+        for en in self.engines.values():
+            d = en.desk
+            px = f"{en.price:,.{en.asset.digits}f}" if en.price else "no price yet"
+            parts.append(f"{en.asset.name} {px} ({len(en.board.ready(now))} of {len(en.names)} exchanges, {sum(p.counts and bool(p.entry_ts) for p in d.done)} trades, {sum(p.counts for p in d.live)} open, {len(en.tracks) // 3} signals)")
+        print(f"{report.ist(now, '%H:%M')}  account {report.rs(self.book.cash, False)}  " + "  ".join(parts), flush=True)
+
+
+def feed(a: Asset, src: feeds.Sources, on, listed, st: feeds.Status, rest: str, socket: str, okx: str, again=None, expiries=lambda: []) -> list:
+    """Every live line of one market."""
+    tag = "" if a.options else f"{a.key} "
+    jobs = [feeds.listen(f"{tag}delta", socket, [], partial(feeds.delta, perp=a.perp, lot=a.lot), None, on, st, again, lambda: feeds.delta_hello(expiries() if a.options else [], a.perp))]
+    jobs.append(feeds.poll_trades(listed, st, rest, symbol=a.perp, lot=a.lot))
+    jobs += [feeds.poll_trades(on, st, rest, 3.0, s, lot, v) for v, s, lot in src.also]
+    for n, (u, h, p, ping) in src.sockets.items():
+        if n == "okx" and not a.options:
+            try:
+                size = feeds.okx_size(h[0]["args"][0]["instId"], okx)
+            except (ConnectionError, KeyError, IndexError):
+                size = src.okx_size
+            p = partial(p, size=size)
+        jobs.append(feeds.listen(f"{tag}{n}", u, h, p, ping, on, st, quiet=60 if a.options else 900))
+    return jobs
 
 
 def pick(cfg: Settings, fresh: bool) -> Path:
@@ -226,8 +279,7 @@ def pick(cfg: Settings, fresh: bool) -> Path:
         if not fresh and time.time() < old["began"] + old["hours"] * 3600:
             return f.parent
         run = Run(cfg, f.parent, old["hours"])           # its time is over, or a fresh start was asked for: write down what there is
-        run.began = old["began"]
-        run.engine.load(old["engine"])
+        run.restore(old)
         run.end_late()
         print(f"The test that began at {report.ist(run.began)} did not run to its end. Its report: {f.parent / 'report.html'}")
     return base / datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -339,34 +391,40 @@ async def _raw(seconds: float) -> int:
     return 0
 
 
-async def _check(seconds: float) -> int:
-    got: dict[str, list] = {}
-    st = feeds.Status()
+async def _check(seconds: float, markets: str) -> int:
+    st, got, ok = feeds.Status(), {}, True
     cs, ev = feeds.chain()
     now, spot = time.time(), next((e.spot for e in ev if isinstance(e, Mark) and e.spot), 0.0)
     near = {c.symbol for c in sorted((c for c in cs if c.expiry > now + 3600), key=lambda c: (c.expiry, abs(c.strike - spot)))[:6]}
     exps = sorted({(c.expiry, c.symbol.split("-")[-1]) for c in cs if c.expiry > now})
     print(f"Option chain: {len(cs)} contracts, {len(exps)} expiries, nearest {report.ist(exps[0][0])}")
 
-    def keep(e) -> None:
-        k = f"{e.venue} trades" if isinstance(e, Trade) else "option trades" if isinstance(e, OptionTrade) else "delta quotes" if isinstance(e, Quote) else "delta marks"
-        got.setdefault(k, []).append(e)
+    def keep(k: str, e) -> None:
+        what = f"{e.venue} trades" if isinstance(e, Trade) else "option trades" if isinstance(e, OptionTrade) else "quotes" if isinstance(e, Quote) else "marks"
+        got.setdefault((k, what), []).append(e)
 
-    jobs = [feeds.listen("delta", feeds.SOCKET, [], feeds.delta, None, keep, st, None, lambda: feeds.delta_hello([x for _, x in exps[:2]]))]
-    jobs += [feeds.listen(n, u, h, p, g, keep, st) for n, (u, h, p, g) in feeds.TRADES.items()] + [feeds.poll_trades(keep, st), feeds.poll_option_trades(lambda: near, keep, st)]
+    jobs = [feeds.poll_option_trades(lambda: near, partial(keep, "BTC"), st)]
+    keys = [k.strip() for k in markets.split(",")]
+    for k in keys:
+        a = ASSETS[k]
+        jobs += feed(a, feeds.sources(a), partial(keep, k), partial(keep, k), st, feeds.REST, feeds.SOCKET, feeds.OKX, None, lambda: [x for _, x in exps[:2]])
     ts = [asyncio.create_task(j) for j in jobs]
     await asyncio.sleep(seconds)
     for t in ts:
         t.cancel()
     await asyncio.gather(*ts, return_exceptions=True)
-    print(f"Price steps of the options: {sorted({c.tick for c in cs})}")
-    for k in ["delta quotes", "delta marks", "option trades"] + [f"{v} trades" for v in VENUES]:
-        x = got.get(k, [])
-        print(f"{k:18s} {len(x):6d}  {x[-1] if x else st.state.get(k.split()[0], 'nothing received')}")
-    need = got.get("delta quotes") and any(isinstance(e, Quote) and e.symbol == feeds.PERP for e in got["delta quotes"]) and any(e.symbol != feeds.PERP for e in got["delta quotes"])
-    marks = any(isinstance(e, Mark) and e.spot > 0 for e in got.get("delta marks", []))
-    ok = bool(need and marks and sum(bool(got.get(f"{v} trades")) for v in VENUES) >= 2)
-    print("Ready." if ok else "Not ready: Delta quotes, the index price and at least two exchanges are needed.")
+    for k in keys:
+        a = ASSETS[k]
+        q, m = [e for e in got.get((k, "quotes"), []) if e.symbol == a.perp], [e for e in got.get((k, "marks"), []) if e.symbol == a.perp]
+        print(f"== {a.name}: {len(q)} quotes of {a.perp}, last {q[-1].bid if q else '-'} / {q[-1].ask if q else '-'}; open interest {m[-1].oi if m else '-'}")
+        n = 0
+        for v, label in a.venues:
+            x = got.get((k, f"{v} trades"), [])
+            n += bool(x)
+            print(f"   {label:22s} {len(x):6d} trades  {x[-1] if x else ''}")
+        ok &= bool(q) and (n >= 2 or not a.options)
+    print(f"Option trades: {len(got.get(('BTC', 'option trades'), []))}. Lines: " + ", ".join(f"{k}: {v}" for k, v in st.state.items()))
+    print("Ready." if ok else "Not ready: Delta's quotes for every market and at least two exchanges for Bitcoin are needed.")
     return 0 if ok else 1
 
 
@@ -393,7 +451,7 @@ def publish(folder: Path, tries: int = 5) -> bool:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(prog="btc", description="Paper trading of Bitcoin options on live prices. It cannot place real orders.")
+    ap = argparse.ArgumentParser(prog="btc", description="Paper trading of Bitcoin options, gold and silver on live prices. It cannot place real orders.")
     ap.add_argument("--settings", default="config/settings.toml")
     sub = ap.add_subparsers(dest="cmd", required=True)
     c = sub.add_parser("check", help="try every live feed for half a minute")
@@ -417,11 +475,11 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
     cfg = Settings.load(a.settings)
     if a.cmd == "check":
-        return _markets() if a.markets else asyncio.run(_raw(a.seconds) if a.raw else _check(a.seconds))
+        return _markets() if a.markets else asyncio.run(_raw(a.seconds) if a.raw else _check(a.seconds, cfg.markets))
     if a.cmd == "demo":
-        from .sim import play
+        from .sim import play_all
         folder = Path(cfg.data_dir) / "demo"
-        s = play(cfg, a.hours, a.edge, a.seed, folder)
+        s = play_all(cfg, a.hours, a.edge, a.seed, folder)
     else:
         folder = fetch(a.tag, Path(cfg.data_dir) / "runs") if a.tag else pick(cfg, a.fresh)
         run, guard = Run(cfg, folder, a.hours, a.tag, a.part, a.send), None
@@ -431,8 +489,7 @@ def main(argv: list[str] | None = None) -> int:
                 print("This test has already ended.")
                 return 0
             if time.time() >= old["began"] + old["hours"] * 3600:
-                run.began, run.hours = old["began"], old["hours"]
-                run.engine.load(old["engine"])
+                run.restore(old)
                 s = run.end_late()
                 print("\n".join(s["verdict"]))
                 return 0 if publish(folder) else 1

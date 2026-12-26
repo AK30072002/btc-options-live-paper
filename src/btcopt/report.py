@@ -12,7 +12,6 @@ import numpy as np
 
 from .desk import TURNED
 from .engine import Engine
-from .market import VENUES
 from .options import LOT
 from .setups import SETUPS
 
@@ -99,7 +98,7 @@ def summary(en: Engine, hours: float, began: float, ended: float) -> dict:
                setups={k: dict(live=_group(d.results("live", k)), closed=_group(d.results("closed", k)), benched=d.benched(k)) for k in SETUPS},
                still_there=dict(checked=sum(p.agreed is not None for p in live), yes=sum(bool(p.agreed) for p in live)), not_filled=sum(not p.entry_ts for p in d.done if p.mode == "live"), skipped=d.skipped, changes=_changes(en),
                odds=en.odds.score() | dict(table=en.odds.table()), start=dict(checks=en.start_odds.checks, right=en.start_odds.right), forecast=en.vol.quality,
-               venues={VENUES[k]: dict(trades=f.trades, bought=f.bought, sold=f.sold) for k, f in en.board.flows.items()},
+               venues={en.names[k]: dict(trades=f.trades, bought=f.bought, sold=f.sold) for k, f in en.board.flows.items()},
                reasons={r: dict(trades=len(x), net=sum(p.net for p in x)) for r in sorted({p.reason for p in live}) if (x := [p for p in live if p.reason == r])},
                real=chance_real([p.net for p in live], len(SETUPS)))
     if len(m) > 40:
@@ -190,7 +189,7 @@ def _price_chart(en: Engine) -> str:
     ps = [p for p in en.desk.done if p.mode == "live" and p.entry_ts]
     v = [b for _, b in m]
     pad = (max(v) - min(v)) * .06 or 1
-    g, x, y = _axes(m[0][0], m[-1][0], min(v) - pad, max(v) + pad, lambda q: f"{q:,.0f}")
+    g, x, y = _axes(m[0][0], m[-1][0], min(v) - pad, max(v) + pad, lambda q: f"{q:,.{en.asset.digits}f}")
     line = " ".join(f"{x(t):.1f},{y(b):.1f}" for t, b in m)
     marks = "".join(f'<line x1={x(p.entry_ts):.1f} y1={y(p.entry_spot):.1f} x2={x(p.exit_ts):.1f} y2={y(p.exit_spot):.1f} stroke="var(--{"good" if p.net > 0 else "bad"})" stroke-width=2 />'
                     f'<path d="M{x(p.entry_ts):.1f} {y(p.entry_spot) - p.side * 6:.1f}l-5 {p.side * 10}h10z" fill="var(--{"good" if p.net > 0 else "bad"})" stroke="var(--panel)"><title>'

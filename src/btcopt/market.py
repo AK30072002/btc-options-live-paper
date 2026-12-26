@@ -6,6 +6,31 @@ from dataclasses import dataclass, field
 
 VENUES = {"delta": "Delta India", "binance": "Binance", "bybit": "Bybit", "okx": "OKX", "deribit": "Deribit", "coinbase": "Coinbase", "kraken": "Kraken"}
 FUTURES = ("delta", "bybit", "okx", "deribit")      # these trade the perpetual future; the others trade real Bitcoin
+
+
+@dataclass(frozen=True, slots=True)
+class Asset:
+    """One market. Bitcoin is traded through its options. Gold and silver through Delta's perpetual futures."""
+
+    key: str
+    name: str
+    perp: str
+    lot: float                                    # Bitcoin, or ounces, in one contract
+    tick: float
+    venues: tuple[tuple[str, str], ...]
+    futures: tuple[str, ...]
+    options: bool = False
+    rate: float = 0.0003                          # fee each way, share of the value of the contract
+    rough_cost: float = 0.0009                    # there and back, share of the price, until a real trade has been priced
+    digits: int = 0
+
+
+BTC = Asset("BTC", "Bitcoin", "BTCUSD", 0.001, 0.5, tuple(VENUES.items()), FUTURES, options=True)
+GOLD = Asset("GOLD", "Gold", "XAUTUSD", 0.001, 0.01, (("delta", "Delta India, XAUT"), ("paxg", "Delta India, PAXG"), ("binance", "Binance"), ("bybit", "Bybit"), ("okx", "OKX"),
+             ("deribit", "Deribit"), ("coinbase", "Coinbase"), ("kraken", "Kraken")), ("delta", "paxg", "bybit", "okx", "deribit"), rate=0.0001, rough_cost=0.00025, digits=1)
+SILVER = Asset("SILVER", "Silver", "SILVERUSD", 0.1, 0.01, (("delta", "Delta India, silver"), ("slvon", "Delta India, SLVON"), ("bybit", "Bybit"), ("okx", "OKX"), ("deribit", "Deribit")),
+               ("delta", "slvon", "bybit", "okx", "deribit"), rate=0.0001, rough_cost=0.0007, digits=2)
+ASSETS = {a.key: a for a in (BTC, GOLD, SILVER)}
 STEP = 5                                             # seconds per flow bucket
 
 
@@ -201,6 +226,12 @@ class Board:
     """All exchanges together."""
 
     flows: dict[str, Flow] = field(default_factory=lambda: {v: Flow() for v in VENUES})
+    futures: tuple[str, ...] = FUTURES
+    one_scale: bool = True             # all exchanges quote nearly the same price
+
+    @classmethod
+    def of(cls, a: Asset) -> "Board":
+        return cls({k: Flow() for k, _ in a.venues}, a.futures, a.options)
 
     def add(self, t: Trade) -> None:
         self.flows[t.venue].add(t)
@@ -233,5 +264,7 @@ class Board:
         total, net = sum(b.bought + b.sold for b in bs), sum(b.bought - b.sold for b in bs)
         if not usual or total < times * usual or abs(net) < lean * total:
             return None
-        d = self.flows["delta"].window(now, seconds) or bs      # the zone is drawn on the prices we trade against
+        d = self.flows["delta"].window(now, seconds) or (bs if self.one_scale else [])      # the zone is drawn on the prices we trade against
+        if not d:
+            return None
         return Zone(1 if net > 0 else -1, min(b.low for b in d), max(b.high for b in d), now, total / usual)

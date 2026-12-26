@@ -3,16 +3,18 @@ from __future__ import annotations
 
 import time
 from collections import deque
+from dataclasses import asdict
 from math import sqrt
 
 import numpy as np
 
+from . import ideas
 from .desk import BESIDE, Desk
-from .feeds import PERP, Event
+from .feeds import Event
 from .forecast import History, Start, VolForecast, fit_start, frames_say, sign
-from .market import FUTURES, VENUES, Board, Candle, Frame, Mark, OptionTrade, Quote, Trade, Zone
+from .market import BTC, Asset, Board, Candle, Frame, Mark, OptionTrade, Quote, Trade, Zone
 from .odds import KEYS, LiveOdds
-from .options import YEAR, Contract, implied, parse_symbol
+from .options import YEAR, Contract, both_sides, implied, parse_symbol
 from .settings import Settings
 from .setups import SETUPS, Moment, Signal, Watcher
 
@@ -22,11 +24,12 @@ QUIET = 15.0             # seconds without a price that count as a gap
 
 
 class Engine:
-    def __init__(self, cfg: Settings):
-        self.cfg = cfg
+    def __init__(self, cfg: Settings, asset: Asset = BTC):
+        self.cfg, self.asset = cfg, asset
+        self.names = dict(asset.venues)
         self.frames = {k: Frame(s) for k, s in FRAMES.items()}
-        self.board = Board()
-        self.desk = Desk(cfg)
+        self.board = Board.of(asset)
+        self.desk = Desk(cfg, asset)
         self.odds = LiveOdds()
         self.start_odds = Start()
         self.vol = VolForecast()
@@ -52,6 +55,17 @@ class Engine:
         self._calm_from = 0.0
         self._check: list[tuple[int, int]] = []    # live trades waiting to be compared with the finished candle
         self.moment: Moment | None = None
+        self.flip = 0.0                            # short futures are kept as flip minus price
+        self.today: list[tuple[float, float, float]] = []      # high, low and dollars of each finished minute since midnight UTC
+        self._traded = 0.0
+        self.levels: tuple[float, float, float] | None = None  # yesterday's value area
+        self.recent: deque[tuple[float, float, float]] = deque(maxlen=90)      # time, high and low of the last finished minutes
+        self.oi: deque[tuple[float, float]] = deque(maxlen=2000)
+        self.tracks: list[ideas.Track] = []
+        self._open_tracks: list[ideas.Track] = []
+        self._n = 0
+        self.ends = float("inf")                   # when the test ends
+        self._trapped: tuple = (None, None)        # renewed once a minute
 
     # -- before the start ----------------------------------------------------------------------------------
     def warm(self, delta_candles: History, market: History | None) -> None:
@@ -62,6 +76,8 @@ class Engine:
                 f.feed(t, o, h, l, c)
             self._minute_done(t, c)
             self._new_day(t, o)
+            self.today.append((h, l, v))
+            self.recent.append((t, h, l))
             self._pv, self._vv = self._pv + (h + l + c) / 3 * v, self._vv + v
         m = market if market is not None and len(market) > 20_000 else delta_candles
         self.vol.fit(m)
@@ -73,6 +89,9 @@ class Engine:
     def _new_day(self, ts: float, price: float) -> None:
         d = int(ts // 86400)
         if d != self._day:
+            if self.today:
+                self.levels = ideas.value_area(*zip(*self.today)) or self.levels
+            self.today = []
             self._day, self._pv, self._vv, self._day_open, self._steps, self._count = d, 0.0, 0.0, price, 0.0, 0
 
     def _minute_done(self, ts: float, close: float) -> None:
@@ -80,6 +99,18 @@ class Engine:
             self._steps += abs(close - self._last_minute)
             self._count += 1
         self._last_minute = close
+
+    def yesterday(self, h: History) -> None:
+        """Yesterday's value area from another exchange's candles, moved to the price level we trade at. For markets that trade little on Delta."""
+        day = int(time.time() // 86400) - 1 if not self.last else int(self.last // 86400) - 1
+        k = h.ts // 86400 == day
+        lv = ideas.value_area(h.h[k], h.l[k], h.value[k]) if k.sum() > 60 else None
+        if lv and self._last_minute:
+            x = self._last_minute / float(h.c[-1])
+            self.levels = tuple(v * x for v in lv)
+
+    def interest_before(self, points: list[tuple[float, float]]) -> None:
+        self.oi.extend(points)
 
     # -- live events ------------------------------------------------------------------------------------------
     def on(self, e: Event) -> None:
@@ -89,8 +120,13 @@ class Engine:
                 self._new_day(e.ts, e.price)
                 v = e.price * e.btc
                 self._pv, self._vv = self._pv + e.price * v, self._vv + v
+                self._traded += v
+                if self.flip:
+                    n = e.btc / self.asset.lot
+                    self.desk.on_trade(f"{self.asset.perp} long", e.ts, e.price, n, e.side)
+                    self.desk.on_trade(f"{self.asset.perp} short", e.ts, self.flip - e.price, n, -e.side)
         elif isinstance(e, Quote):
-            if e.symbol == PERP:
+            if e.symbol == self.asset.perp:
                 if e.bid > 0 and e.ask > e.bid:
                     self._price(e)
             else:
@@ -100,14 +136,19 @@ class Engine:
         elif isinstance(e, OptionTrade):
             self.desk.on_trade(e.symbol, e.ts, e.price, e.size, e.side)
         elif isinstance(e, Mark):
-            self.index = e.spot or self.index
-            c = self._contract(e.symbol) if e.symbol != PERP else None
+            if self.asset.options:
+                self.index = e.spot or self.index
+            if e.symbol == self.asset.perp and e.oi and (not self.oi or e.ts - self.oi[-1][0] >= 30):
+                if self.oi and not 0.5 < e.oi / self.oi[-1][1] < 2:
+                    self.oi.clear()                # the history counts in another unit
+                self.oi.append((e.ts, e.oi))
+            c = self._contract(e.symbol) if e.symbol != self.asset.perp else None
             if c:
                 c.iv, c.oi = e.iv, e.oi or c.oi
 
     def _contract(self, s: str) -> Contract | None:
         if s not in self.chain:
-            c = parse_symbol(s)
+            c = parse_symbol(s) if self.asset.options else None
             if c is None:
                 return None
             self.chain[s] = c
@@ -125,6 +166,8 @@ class Engine:
         self.first = self.first or ts
         self.last, self.price, self.quote, self.now = ts, p, q, ts
         self._new_day(ts, p)
+        if not self.asset.options:
+            self._both(q)
         if q.bid_size + q.ask_size > 0 and (not self.waiting or ts - self.waiting[-1][0] >= 0.5):
             self.waiting.append((ts, (q.bid_size - q.ask_size) / (q.bid_size + q.ask_size)))
         done = {}
@@ -134,11 +177,30 @@ class Engine:
                 done[k] = c
         if "1m" in done:
             self.vol.minute(done["1m"].start, done["1m"].close)
-            self._minute_done(done["1m"].start, done["1m"].close)
+            k = done["1m"]
+            self._minute_done(k.start, k.close)
+            self.today.append((k.high, k.low, self._traded))
+            self.recent.append((k.start, k.high, k.low))
+            self._traded = 0.0
             self._each_minute(ts)
         if "5m" in done:
             self._closed(ts, done["5m"])
         self.desk.on_price(ts, p)
+        if self._open_tracks:
+            self._open_tracks = [t for t in self._open_tracks if not t.follow(ts, p)]
+
+    def _both(self, q: Quote) -> None:
+        """The future as something to buy (long) and something to sell short."""
+        self.index = (q.bid + q.ask) / 2
+        if not self.flip:
+            self.flip = float(round(2 * self.index))
+        s = self.asset.perp
+        if f"{s} long" not in self.chain:
+            for c in both_sides(s, self.asset.lot, self.asset.tick, self.flip):
+                self.chain[c.symbol] = c
+        a, b = self.chain[f"{s} long"], self.chain[f"{s} short"]
+        a.bid, a.bid_size, a.ask, a.ask_size, a.ts = q.bid, q.bid_size, q.ask, q.ask_size, q.ts
+        b.bid, b.bid_size, b.ask, b.ask_size, b.ts = self.flip - q.ask, q.ask_size, self.flip - q.bid, q.bid_size, q.ts
 
     # -- what the setups see --------------------------------------------------------------------------------------
     @property
@@ -147,7 +209,7 @@ class Engine:
 
     def _evidence(self, now: float, price: float, atr: float, trends: tuple[int, int, int], ago: float | None) -> tuple[dict[str, int], float | None, float | None]:
         b = self.board
-        p5, p1, fut = b.push(now, 300), b.push(now, 60), b.push(now, 300, FUTURES)
+        p5, p1, fut = b.push(now, 300), b.push(now, 60), b.push(now, 300, self.asset.futures)
         up, down, n = b.agree(now)
         mom = sign((price - ago) / atr, 0.4) if ago is not None and atr else 0
         w = [x for t, x in self.waiting if t > now - 60]
@@ -184,7 +246,11 @@ class Engine:
         e, p1, p5 = self._evidence(now, price, atr, trends, ago)
         side = "live" if live else "closed"
         p = self.odds.read(e) if live else self.odds.chance(e)
-        return Moment(now, price, atr, trends, self.vwap, self._moved(price), bar, min(c.low for c in before), max(c.high for c in before), p1, p5, e, p, self.zones[side])
+        seen = done[-80:] + ([Candle(f5.run.start, f5.run.open, f5.run.high, f5.run.low, f5.run.close)] if live else [])
+        near = [(h, l) for t, h, l in self.recent if t > now - 5400] + [(price, price)]
+        extra = dict(levels=self.levels, lately=(min(x[1] for x in near), max(x[0] for x in near)), pocket=ideas.pocket(seen, price, atr), tired=ideas.tired([c.close for c in seen[-24:]]),
+                     absorbed=self._trapped[0], interest=self._trapped[1])
+        return Moment(now, price, atr, trends, self.vwap, self._moved(price), bar, min(c.low for c in before), max(c.high for c in before), p1, p5, e, p, self.zones[side], **extra)
 
     # -- time -----------------------------------------------------------------------------------------------------
     def step(self, now: float) -> None:
@@ -203,6 +269,7 @@ class Engine:
         self.odds.follow(now, m.price, m.atr)
         self._burst(now, "live", 60)
         for s in self.live_eye.look(m):
+            self._follow(s, m)
             p = self._take(s, "live", m)
             if p:
                 self._check.append((p.id, p.side))
@@ -241,13 +308,24 @@ class Engine:
             if p.mode == mode and p.setup == "order_flow" and p.entry_ts and not p.exit_due and m.evidence["exchanges"] == m.evidence["futures"] == -p.side:
                 self.desk.turned(p, now)
 
+    def _follow(self, s: Signal, m: Moment) -> None:
+        """Every live signal, taken or not, is also followed on price alone, beside its coin-flip twin and the version with a near target."""
+        cost = self.desk.cost_points or m.price * self.asset.rough_cost
+        busy = {(t.setup, t.kind) for t in self._open_tracks}
+        new = [t for t in ideas.tracks(self._n + 1, s.setup, s.side, m.now, m.price, s.side * (m.price - s.stop), s.side * (s.target - m.price), s.hold, m.atr, cost, self.ends)
+               if (t.setup, "near" if t.kind == "near" else "signal") not in busy]
+        if new:
+            self._n += 1
+            self.tracks += new
+            self._open_tracks += new
+
     def _take(self, s: Signal, mode: str, m: Moment):
         sd = self.vol.move(m.now, m.now + 7200, self.price)
         if not sd or not self.index:
             self.desk.skip(mode, "no forecast or index price yet")
             return None
         p = self.desk.decide(s, mode, m.now, self.price, self.index, sd, list(self.chain.values()))
-        self.log(m.now, "signal", f"{SETUPS[s.setup]} {'up' if s.side > 0 else 'down'} ({SAID[mode]} candle) at {self.price:,.0f}: {s.why}" + ("" if p else f"; not taken: {self.desk.why}"))
+        self.log(m.now, "signal", f"{SETUPS[s.setup]} {'up' if s.side > 0 else 'down'} ({SAID[mode]} candle) at {self.price:,.{self.asset.digits}f}: {s.why}" + ("" if p else f"; not taken: {self.desk.why}"))
         return p
 
     def _each_minute(self, now: float) -> None:
@@ -256,10 +334,11 @@ class Engine:
         b = self.board
         a = self.frames["5m"].range(True)
         self.minutes.append((round(now), self.price, b.push(now, 60), b.push(now, 300), a, self.odds.p, self.vol.yearly(now, self.price), self.implied_vol(now), self.vwap, len(b.ready(now))))
+        self._trapped = ideas.absorbed(self.minutes, a), ideas.interest(self.oi, now)
 
     def implied_vol(self, now: float) -> float | None:
         """What at-the-money options assume, from the nearest usable expiry."""
-        if not self.index:
+        if not self.index or not self.asset.options:
             return None
         ok = [c for c in self.chain.values() if 0 < c.bid < c.ask and now - c.ts < 60 and c.expiry - now > 6 * 3600]
         if not ok:
@@ -278,16 +357,21 @@ class Engine:
             return
         who = f"{SETUPS[p.setup]} ({SAID[p.mode]} candle)"
         if kind == "waiting":
-            self.log(p.placed, "order", f"{who}: waiting to buy {p.lots} x {p.symbol} at ${p.limit:,.1f}, asking price ${p.ask0:,.1f}")
+            self.log(p.placed, "order", f"{who}: waiting for {p.lots} x {p.symbol} at ${p.shown(p.limit):,.2f}, at once it would be ${p.shown(p.ask0):,.2f}")
         elif kind == "open":
-            self.log(p.entry_ts, "open", f"{who}: bought {p.lots} x {p.symbol} at ${p.buy:,.1f}, stop {p.stop:,.0f}, target {p.target:,.0f}")
+            self.log(p.entry_ts, "open", f"{who}: in, {p.lots} x {p.symbol} at ${p.shown(p.buy):,.2f}, stop {p.stop:,.{self.asset.digits}f}, target {p.target:,.{self.asset.digits}f}")
         elif kind == "close":
-            self.log(p.exit_ts, "close", f"{who}: sold {p.symbol} at ${p.sell:,.1f}, {p.reason}, {'−' if p.net < 0 else '+'}₹{abs(p.net):,.0f} after ₹{p.costs:,.0f} of costs")
+            self.log(p.exit_ts, "close", f"{who}: out, {p.symbol} at ${p.shown(p.sell):,.2f}, {p.reason}, {'−' if p.net < 0 else '+'}₹{abs(p.net):,.0f} after ₹{p.costs:,.0f} of costs")
         else:
             self.log(p.exit_ts, "missed", f"{who}: {p.reason}")
 
     def finish(self, now: float) -> None:
         """The test is over: sell everything at the current bid."""
+        for t in self._open_tracks:
+            if self.price:
+                t.until = min(t.until, now)
+                t.follow(now, self.price)
+        self._open_tracks = []
         for p in self.desk.live:
             c = self.chain.get(p.symbol)
             if p.entry_ts and (c is None or c.bid <= 0):          # no price is not a price of zero
@@ -305,7 +389,8 @@ class Engine:
         eye = lambda w: dict(last=w.last, used=sorted(w.used))  # noqa: E731
         return dict(first=self.first, last=self.last, gaps=self.gaps, desk=self.desk.dump(), odds=self.odds.dump(), minutes=self.minutes, events=list(self.events),
                     live=eye(self.live_eye), closed=eye(self.closed_eye), start=dict(w=self.start_odds.w, sd=self.start_odds.sd, checks=self.start_odds.checks, right=self.start_odds.right),
-                    quality=self.vol.quality, venues={k: f.dump() for k, f in self.board.flows.items()})
+                    quality=self.vol.quality, venues={k: f.dump() for k, f in self.board.flows.items()},
+                    flip=self.flip, levels=self.levels, tracks=[asdict(t) for t in self.tracks], n=self._n)
 
     def load(self, d: dict, resume: float | None = None) -> None:
         self.first, self.last, self.gaps = d["first"], d["last"], [tuple(g) for g in d["gaps"]]
@@ -316,6 +401,10 @@ class Engine:
         for w, k in ((self.live_eye, "live"), (self.closed_eye, "closed")):
             w.last, w.used = d[k]["last"], {tuple(u) for u in d[k]["used"]}
         self.start_odds = Start(**d["start"])
+        self.flip, self._n = d.get("flip", 0.0), d.get("n", 0)
+        self.levels = tuple(d["levels"]) if d.get("levels") else self.levels
+        self.tracks = [ideas.Track(**t) for t in d.get("tracks", [])]
+        self._open_tracks = [t for t in self.tracks if not t.end]
         for k, v in d["venues"].items():
             self.board.flows[k].load(v, time.time() if resume is None else resume)
 
@@ -328,12 +417,12 @@ class Engine:
             candles=[[c.start, c.open, c.high, c.low, c.close] for c in list(f.done)[-90:] + run], vwap=self.vwap, atr=f.range(True),
             trends={k: x.trend(True) for k, x in self.frames.items()}, moved=m.moved if m else None,
             odds=dict(p=self.odds.p, table=self.odds.table(), **self.odds.score()),
-            venues=[dict(name=VENUES[v], kind="future" if v in FUTURES else "spot", ready=v in b.ready(now), push1=_push(fl, now, 60), push5=_push(fl, now, 300), net5=fl.net(now, 300),
+            venues=[dict(name=self.names[v], kind="future" if v in self.asset.futures else "spot", ready=v in b.ready(now), push1=_push(fl, now, 60), push5=_push(fl, now, 300), net5=fl.net(now, 300),
                          trades=fl.trades, quiet=now - fl.last if fl.last else None) for v, fl in b.flows.items()],
             push1=b.push(now, 60), push5=b.push(now, 300), busy=b.busy(now), vol=dict(forecast=self.vol.yearly(now, self.price), implied=self.implied_vol(now)),
-            open=[dict(id=p.id, mode=p.mode, setup=SETUPS[p.setup], side=p.side, symbol=p.symbol, lots=p.lots, buy=p.buy, stop=p.stop, target=p.target, until=p.until, counts=p.counts, filled=bool(p.entry_ts),
+            open=[dict(id=p.id, mode=p.mode, setup=SETUPS[p.setup], side=p.side, symbol=p.symbol, lots=p.lots, buy=p.shown(p.buy), stop=p.stop, target=p.target, until=p.until, counts=p.counts, filled=bool(p.entry_ts),
                        net=self.desk.marked(p, self.price or 0, self.chain.get(p.symbol)), risk=p.risk, average=p.average, why=p.why) for p in self.desk.live if p.mode not in BESIDE],
-            closed=[dict(id=p.id, mode=p.mode, setup=SETUPS[p.setup], side=p.side, symbol=p.symbol, lots=p.lots, buy=p.buy, sell=p.sell, entry=p.entry_ts, exit=p.exit_ts, reason=p.reason, gross=p.gross,
+            closed=[dict(id=p.id, mode=p.mode, setup=SETUPS[p.setup], side=p.side, symbol=p.symbol, lots=p.lots, buy=p.shown(p.buy), sell=p.shown(p.sell), entry=p.entry_ts, exit=p.exit_ts, reason=p.reason, gross=p.gross,
                          costs=p.costs, net=p.net, counts=p.counts) for p in sorted(self.desk.done, key=lambda p: p.exit_ts) if p.entry_ts and p.mode not in BESIDE][-60:],
             cash=self.desk.cash, events=list(self.events)[-60:], skipped=self.desk.skipped, keys=KEYS)
 

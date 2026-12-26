@@ -29,6 +29,9 @@ class Contract:
     iv: float | None = None
     oi: float = 0.0
     tick: float = 0.1     # smallest price step
+    lot: float = LOT
+    linear: bool = False  # a future: gains one dollar for each dollar of the market
+    flip: float = 0.0     # a short future is kept as buying (flip minus price), so that one set of rules serves both sides
 
     @property
     def mid(self) -> float:
@@ -42,6 +45,11 @@ def parse_symbol(s: str) -> Contract | None:
         return None
     d = datetime.strptime(p[3], "%d%m%y").replace(hour=12, tzinfo=timezone.utc)
     return Contract(s, p[0] == "C", float(p[2]), d.timestamp())
+
+
+def both_sides(symbol: str, lot: float, tick: float, flip: float) -> tuple[Contract, Contract]:
+    """A perpetual future as two things that can be bought: the long and the short."""
+    return (Contract(f"{symbol} long", True, 0.0, 1e12, tick=tick, lot=lot, linear=True), Contract(f"{symbol} short", False, 0.0, 1e12, tick=tick, lot=lot, linear=True, flip=flip))
 
 
 def _n(x: float) -> float:
@@ -87,9 +95,9 @@ def prices(s: np.ndarray, k: float, t: np.ndarray, vol: float, call: bool) -> np
     return w * (s * _cdf(w * d1) - k * _cdf(w * (d1 - q)))
 
 
-def fee(spot, premium, rate: float, cap: float, gst: float):
+def fee(spot, premium, rate: float, cap: float, gst: float, lot: float = LOT):
     """Dollars for one contract, one way."""
-    return np.minimum(rate * spot, cap * premium) * LOT * (1 + gst)
+    return np.minimum(rate * spot, cap * premium) * lot * (1 + gst)
 
 
 @dataclass(frozen=True, slots=True)
@@ -179,12 +187,18 @@ class Value:
 
 
 def worth(c: Contract, spot: float, side: int, e: Endings, now: float, fees: tuple[float, float, float], buy: float | None = None) -> Value | None:
-    left = c.expiry - now
+    left, lot = c.expiry - now, c.lot
+    half, buy = (c.ask - c.bid) / 2, buy or c.ask
+    s = spot + side * e.move
+    if c.linear:
+        out = c.mid + e.move - half
+        pay = (out - buy) * lot - fee(spot, buy, *fees, lot) - fee(s, out, *fees, lot)
+        worst = float(e.move[e.kind == 0][0])
+        round_trip = float((buy - c.mid + half) * lot + 2 * fee(spot, buy, *fees, lot))
+        return Value(c, float(np.dot(e.chance, pay)), float(e.chance[pay > 0].sum()), float(round_trip - worst * lot), round_trip, 0.0, 1.0)
     iv = implied(c.mid, spot, c.strike, left / YEAR, c.call)
     if iv is None:
         return None
-    half, buy = (c.ask - c.bid) / 2, buy or c.ask
-    s = spot + side * e.move
     out = np.maximum(0.0, prices(s, c.strike, (c.expiry - e.time) / YEAR, iv, c.call) - half)
     buy_fee = fee(spot, buy, *fees)
     pay = (out - buy) * LOT - buy_fee - fee(s, out, *fees)
@@ -200,21 +214,21 @@ def usable(c: Contract, now: float, max_spread: float, min_left: float) -> bool:
 
 
 def best_contract(chain: list[Contract], spot: float, side: int, e: Endings, now: float, risk: float, capital: float, fees: tuple[float, float, float],
-                  max_spread: float, min_left: float, most_cost: float = float("inf"), wait: bool = False) -> tuple[Value, int] | str | None:
+                  max_spread: float, min_left: float, most_cost: float = float("inf"), wait: bool = False, leverage: float = 1.0) -> tuple[Value, int] | str | None:
     """The strike and expiry with the best average for the money at risk, and how many contracts. Money in dollars.
     most_cost is in Bitcoin points. DEAR means that there are usable options, but all of them cost more than that."""
     best, dear = None, False
     for c in chain:
-        if c.call is not (side > 0) or abs(c.strike / spot - 1) > 0.03 or not usable(c, now, max_spread, min_left):
+        if c.call is not (side > 0) or (not c.linear and abs(c.strike / spot - 1) > 0.03) or not usable(c, now, max_spread, min_left):
             continue
         buy = wait_price(c) if wait else c.ask
         v = worth(c, spot, side, e, now, fees, buy)
-        if v is None or v.loss <= 0 or not 0.15 <= abs(v.delta) <= 0.85:
+        if v is None or v.loss <= 0 or (not c.linear and not 0.15 <= abs(v.delta) <= 0.85):
             continue
-        if v.cost / LOT / abs(v.delta) > most_cost:
+        if v.cost / c.lot / abs(v.delta) > most_cost:
             dear = True
             continue
-        lots = int(min(risk / v.loss, 0.9 * capital / (buy * LOT), c.ask_size))
+        lots = int(min(risk / v.loss, 0.9 * leverage * capital / (spot * c.lot) if c.linear else 0.9 * capital / (buy * LOT), c.ask_size))
         if lots < 1:
             continue
         score = v.average / v.loss          # per dollar at risk, so that small and large contracts compare fairly

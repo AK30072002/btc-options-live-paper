@@ -10,10 +10,12 @@ held      closed early because the orders turned round; kept to the stop, the ta
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
 
 import numpy as np
 
+from .market import BTC, Asset
 from .options import DEAR, LOT, Contract, Value, best_contract, endings, fee, wait_price
 from .settings import Settings
 from .setups import Signal
@@ -65,16 +67,26 @@ class Position:
     spot0: float = 0.0
     hit: float = 0.0             # contracts that sellers traded at our price or lower since then
     of: int = 0                  # the trade that this one is compared with
+    lot: float = LOT
+    flip: float = 0.0            # for a short future: prices are kept as flip minus price
+    locks: int = 0               # how many of the four locks were open
 
     @property
     def open(self) -> bool:
         return not self.exit_ts
 
+    def shown(self, x: float) -> float:
+        """A price as the exchange quotes it."""
+        return self.flip - x if self.flip and x else x
+
 
 class Desk:
-    def __init__(self, cfg: Settings):
-        self.cfg = cfg
-        self.fees = (cfg.fee_rate, cfg.fee_cap, cfg.gst)
+    def __init__(self, cfg: Settings, asset: Asset = BTC):
+        self.cfg, self.asset = cfg, asset
+        self.fees = (cfg.fee_rate, cfg.fee_cap, cfg.gst) if asset.options else (asset.rate, 1e9, cfg.gst)
+        self.together: list[Desk] = [self]                 # the desks that share one account
+        self.room: Callable[[int, float], float] | None = None      # side and rupees wanted: how many may be risked
+        self.cost_points = 0.0                             # what the latest contract would cost, there and back, in price
         self.positions: list[Position] = []
         self.skipped: dict[str, int] = {}
         self.day_net: dict[int, float] = {}
@@ -97,7 +109,10 @@ class Desk:
 
     @property
     def cash(self) -> float:
-        return self.cfg.capital + sum(p.net for p in self.done if p.counts)
+        return self.cfg.capital + sum(p.net for d in self.together for p in d.done if p.counts)
+
+    def lost_today(self, now: float) -> bool:
+        return sum(d.day_net.get(int(now // 86400), 0.0) for d in self.together) <= -self.cfg.day_loss
 
     def results(self, mode: str, setup: str | None = None) -> list[Position]:
         return [p for p in self.done if p.mode == mode and (setup is None or p.setup == setup) and p.entry_ts]
@@ -125,27 +140,41 @@ class Desk:
                 if old:
                     self._add(s, "skipped", now, price, old)
             return None
+        if mode == "live" and self.room and self._in_account(s.setup):
+            v, lots, *rest = got
+            risk = v.loss * lots * self.cfg.inr_per_usd
+            lots = int(lots * self.room(s.side, risk) / risk)
+            if lots < 1 or v.loss * lots * self.cfg.inr_per_usd < 0.2 * min(risk, self.cfg.risk_per_trade):
+                self.skip(mode, "enough of the same risk is open already")
+                return None
+            got = (v, lots, *rest)
         return self._add(s, mode, now, price, got)
+
+    def _in_account(self, setup: str) -> bool:
+        return self.cfg.account == "all" or setup in self.cfg.account.split(",")
 
     def _add(self, s: Signal, mode: str, now: float, price: float, got: tuple[Value, int, float, float, float]) -> Position:
         v, lots, stop, target, wide = got
         inr = self.cfg.inr_per_usd
-        counts = mode == "live"
+        counts = mode == "live" and self._in_account(s.setup)
         note = "stop and target widened to keep costs in proportion" if wide > 1 else ""
-        if counts and self.day_net.get(int(now // 86400), 0.0) <= -self.cfg.day_loss:
+        if mode == "live" and not counts:
+            note = "; ".join(x for x in ("followed only: not one of the account's setups", note) if x)
+        if counts and self.lost_today(now):
             counts, note = False, "followed only: the day's loss limit was reached"
         elif counts and self.benched(s.setup):
             counts, note = False, "followed only: this setup lost over its latest results"
         self._id += 1
         p = Position(self._id, mode, s.setup, s.side, s.why, now, price, price - s.side * stop, price + s.side * target, now + s.hold * (2 if wide > 1.5 else 1), v.contract.symbol,
-                     lots, counts, round(v.average * lots * inr, 2), v.win, round(v.loss * lots * inr, 2), v.iv, note)
+                     lots, counts, round(v.average * lots * inr, 2), v.win, round(v.loss * lots * inr, 2), v.iv, note, lot=v.contract.lot, flip=v.contract.flip,
+                     locks=s.locks)
         self.positions.append(p)
         return p
 
     def _choose(self, s: Signal, now: float, price: float, index: float, sd_share: float, chain: list[Contract], old: bool = False) -> tuple[Value, int, float, float, float] | str | None:
         stop, target = s.side * (price - s.stop), s.side * (s.target - price)
         limits = dict(risk=self.cfg.risk_per_trade / self.cfg.inr_per_usd, capital=self.cash / self.cfg.inr_per_usd, fees=self.fees, max_spread=self.cfg.max_spread,
-                      min_left=self.cfg.min_hours_left * 3600)
+                      min_left=self.cfg.min_hours_left * 3600, leverage=self.cfg.leverage)
         if not old:            # against the setup's own target: moving the target away does not make it easier to reach
             limits |= dict(most_cost=self.cfg.max_cost * target, wait=self.cfg.wait > 0)
         wide, best = 1.0, None
@@ -158,7 +187,8 @@ class Desk:
                 return best
             v = best[0]
             # Costs in Bitcoin points. A stop nearer than three times that would lose to costs alone.
-            need = 3 * v.cost / LOT / abs(v.delta) / stop
+            self.cost_points = v.cost / v.contract.lot / abs(v.delta)
+            need = 3 * self.cost_points / stop
             if need <= wide * 1.02:
                 break
             wide = min(need, 6.0)
@@ -253,8 +283,8 @@ class Desk:
         bid, mid = (c.bid, c.mid) if c and c.bid > 0 else (0.0, 0.0)
         if c and bid and c.bid_size < p.lots:          # the rest sells one gap lower
             bid = max(0.0, bid - (c.ask - c.bid) * (1 - c.bid_size / p.lots))
-        n, inr = p.lots * LOT, self.cfg.inr_per_usd
-        fees = (float(fee(p.entry_spot, p.buy, *self.fees)) + float(fee(price, bid, *self.fees))) * p.lots
+        n, inr = p.lots * p.lot, self.cfg.inr_per_usd
+        fees = (float(fee(p.entry_spot, p.buy, *self.fees, p.lot)) + float(fee(price, bid, *self.fees, p.lot))) * p.lots
         p.exit_ts, p.exit_spot, p.sell = now, price, bid
         p.gross = (mid - p.buy_mid) * n * inr
         p.net = ((bid - p.buy) * n - fees) * inr
@@ -268,8 +298,8 @@ class Desk:
         """What closing now would give, in rupees."""
         if not p.entry_ts or c is None or c.bid <= 0:
             return 0.0
-        fees = (float(fee(p.entry_spot, p.buy, *self.fees)) + float(fee(price, c.bid, *self.fees))) * p.lots
-        return ((c.bid - p.buy) * p.lots * LOT - fees) * self.cfg.inr_per_usd
+        fees = (float(fee(p.entry_spot, p.buy, *self.fees, p.lot)) + float(fee(price, c.bid, *self.fees, p.lot))) * p.lots
+        return ((c.bid - p.buy) * p.lots * p.lot - fees) * self.cfg.inr_per_usd
 
     # -- restart -------------------------------------------------------------------------------------------
     def dump(self) -> dict:
