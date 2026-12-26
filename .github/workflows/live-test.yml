@@ -7,6 +7,9 @@ on:
       hours:
         description: How many hours
         default: "12"
+      close:
+        description: Only write down the test with this number, if its time is over
+        default: ""
       only_check:
         description: Only look at what the exchanges send
         type: boolean
@@ -25,6 +28,7 @@ env:
 jobs:
   check:
     name: Do the exchanges answer?
+    if: ${{ inputs.close == '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -34,10 +38,25 @@ jobs:
       - if: inputs.only_check
         run: .venv/bin/btc check --raw --seconds 40
 
+  close:
+    name: Write down test ${{ inputs.close }}
+    if: ${{ inputs.close != '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -m venv .venv && .venv/bin/pip install -q .
+      - run: |
+          git config user.name "AJAIKRISHNA V A"
+          git config user.email "ajaikrishna15718@gmail.com"
+          .venv/bin/btc run --close --tag "$CLOSE" --port 0
+        env:
+          CLOSE: ${{ inputs.close }}
+
   test:
     name: Part ${{ matrix.part }}
     needs: check
-    if: ${{ !inputs.only_check }}
+    if: ${{ !inputs.only_check && inputs.close == '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 290
     strategy:

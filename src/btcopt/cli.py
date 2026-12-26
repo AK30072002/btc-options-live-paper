@@ -18,6 +18,7 @@ from statistics import median
 from . import feeds, report
 from .engine import Engine
 from .market import VENUES, Mark, Quote, Trade
+from .options import parse_symbol
 from .settings import Settings
 
 log = logging.getLogger("btcopt")
@@ -126,6 +127,8 @@ class Run:
         sent = saved - (self.send or 0) * 60 + 120          # the first report after two minutes shows that sending works
         sending: asyncio.Task | None = None
         try:
+            if self.ends - self.leave_at < min(900, self.hours * 360):              # nobody else is needed for the last minutes
+                self.leave_at = float("inf")
             while time.time() < min(self.ends, self.leave_at):
                 await asyncio.sleep(0.1)
                 now = time.time()
@@ -179,6 +182,19 @@ class Run:
     def files(self, s: dict) -> None:
         (self.folder / "README.md").write_text(report.markdown(s, self.over), encoding="utf-8")
 
+    def end_late(self) -> dict:
+        """The time ran out while nobody was watching. What is still open is closed at the last minute seen, at the price Delta recorded for it."""
+        en, now = self.engine, self.engine.last
+        en.price = feeds.price_at(feeds.PERP, now, self.rest) or (en.minutes[-1][1] if en.minutes else None)
+        for p in [p for p in en.desk.live if p.entry_ts]:
+            c, m = parse_symbol(p.symbol), feeds.price_at(f"MARK:{p.symbol}", now, self.rest)
+            if m:
+                half = max(q.buy - q.buy_mid for q in en.desk.live if q.entry_ts and q.symbol == p.symbol)      # the gap that stood when it was bought
+                c.bid, c.ask, c.bid_size, c.ask_size, c.ts = max(m - half, 0.0), m + half, 1e9, 1e9, now
+                en.chain[p.symbol] = c
+                p.note = "; ".join(x for x in (p.note, "closed at the price Delta recorded") if x)
+        return self.end(now)
+
     def end(self, now: float) -> dict:
         self.engine.finish(now)
         s = report.write(self.engine, self.folder, self.hours, self.began, now)
@@ -208,7 +224,7 @@ def pick(cfg: Settings, fresh: bool) -> Path:
         run = Run(cfg, f.parent, old["hours"])           # its time is over, or a fresh start was asked for: write down what there is
         run.began = old["began"]
         run.engine.load(old["engine"])
-        run.end(run.engine.last)
+        run.end_late()
         print(f"The test that began at {report.ist(run.began)} did not run to its end. Its report: {f.parent / 'report.html'}")
     return base / datetime.now().strftime("%Y%m%d-%H%M%S")
 
@@ -344,6 +360,7 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--fresh", action="store_true", help="start again instead of carrying on with a test that was interrupted")
     r.add_argument("--push", action="store_true", help="send the report to GitHub when the test ends")
     r.add_argument("--tag", default="", help="carry on the test with this name from GitHub, or begin it")
+    r.add_argument("--close", action="store_true", help="only write down the test of that name if its time is over; never begin one")
     r.add_argument("--part", type=float, help="hand over after this many hours")
     r.add_argument("--send", type=float, help="send the report to GitHub every so many minutes")
     d = sub.add_parser("demo", help="a made-up market, to see how it looks")
@@ -370,8 +387,12 @@ def main(argv: list[str] | None = None) -> int:
             if time.time() >= old["began"] + old["hours"] * 3600:
                 run.began, run.hours = old["began"], old["hours"]
                 run.engine.load(old["engine"])
-                run.end(run.engine.last)
+                s = run.end_late()
+                print("\n".join(s["verdict"]))
                 return 0 if publish(folder) else 1
+        if a.close:
+            print("There is no test with this name whose time is over.")
+            return 1
         run.prepare()
         try:
             guard = None if os.environ.get("CI") else awake(run.ends - time.time())

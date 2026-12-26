@@ -281,7 +281,10 @@ class Engine:
     def finish(self, now: float) -> None:
         """The test is over: sell everything at the current bid."""
         for p in self.desk.live:
-            if p.entry_ts:
+            c = self.chain.get(p.symbol)
+            if p.entry_ts and (c is None or c.bid <= 0):          # no price is not a price of zero
+                p.exit_ts, p.reason, p.counts, p.net, p.gross, p.costs = now, "the test ended, and there was no price", False, 0.0, 0.0, 0.0
+            elif p.entry_ts:
                 self.desk.leave(p, now - self.cfg.fill_delay, "the test ended")
             else:
                 p.exit_ts, p.reason, p.counts = now, "not filled: the test ended", False

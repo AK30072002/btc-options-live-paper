@@ -384,7 +384,8 @@ def test_the_real_command_against_a_stand_in_exchange(tmp_path, monkeypatch):
     assert (tmp_path / "live" / "report.html").exists() and json.loads(run.state.read_text())["over"] is True
 
 
-def test_an_interrupted_test_goes_on_and_an_old_one_is_written_down(real, tmp_path):
+def test_an_interrupted_test_goes_on_and_an_old_one_is_written_down(real, tmp_path, monkeypatch):
+    monkeypatch.setattr(feeds, "price_at", lambda symbol, ts, rest: None)
     cfg = Settings(data_dir=str(tmp_path))
     run = cli.Run(cfg, tmp_path / "runs" / "1", 12)
     run.engine = real
@@ -450,3 +451,37 @@ def test_a_fault_in_one_second_does_not_end_the_test(tmp_path, monkeypatch):
     with pytest.raises(ZeroDivisionError):
         run.step()
     assert "ZeroDivisionError" in run.engine.events[-1]["text"]
+
+
+def test_a_test_that_ended_unwatched_is_closed_at_recorded_prices_and_never_at_zero(tmp_path, monkeypatch):
+    cfg = Settings(data_dir=str(tmp_path))
+    en, cs = Engine(cfg), quoted(.5, T0)
+    en.chain, en.first, en.last, en.price = {c.symbol: c for c in cs}, T0, T0, 90000.0
+    p = en.desk.decide(signal(), "live", T0, 90000, 90000, .008, cs)
+    real_name = f"C-BTC-{int(next(c.strike for c in cs if c.symbol == p.symbol))}-271226"
+    c = en.chain[p.symbol]
+    en.desk.fill(T0 + 1.1, 90000, en.chain)
+    p.symbol, en.last = real_name, T0 + 600
+    run = cli.Run(cfg, tmp_path / "runs" / "1", 12, "9")
+    run.engine, run.began = en, time.time() - 13 * 3600
+    run.save()
+
+    def again(answer):
+        r = cli.Run(cfg, run.folder, 12, "9")
+        r.engine.load(json.loads(run.state.read_text())["engine"], T0 + 4e4)
+        monkeypatch.setattr(feeds, "price_at", answer)
+        return r, r.end_late()
+
+    state = run.state.read_text()
+    r, s = again(lambda symbol, ts, rest: 90100.0 if symbol == feeds.PERP else c.mid + 50)
+    q = r.engine.desk.positions[0]
+    assert q.sell == pytest.approx(c.mid + 50 - (c.ask - c.mid)) and q.counts and q.exit_spot == 90100 and s["live"]["trades"] == 1 and "recorded" in q.note
+    run.state.write_text(state)
+    r, s = again(lambda symbol, ts, rest: None)
+    q = r.engine.desk.positions[0]
+    assert not q.counts and q.net == 0 and s["account"]["trades"] == 0 and r.engine.desk.cash == 20000
+
+
+def test_the_last_part_stays_to_the_end():
+    run = cli.Run(Settings(), Path("x"), 12, "t", part=12 - .005)
+    assert 0 < run.ends - run.leave_at < 900

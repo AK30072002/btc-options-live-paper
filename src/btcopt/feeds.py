@@ -156,6 +156,13 @@ def candles(end: float, minutes: int, rest: str = REST) -> History:
     return _history(got, lambda v: (v[4] * LOT * v[3], None))
 
 
+def price_at(symbol: str, ts: float, rest: str = REST) -> float | None:
+    """What Delta recorded for this symbol in the minute of `ts`. MARK: gives the exchange's own valuation of an option."""
+    rows = get(f"{rest}/v2/history/candles?resolution=1m&symbol={symbol}&start={int(ts) - 600}&end={int(ts)}")["result"] or []
+    rows = [r for r in rows if int(r["time"]) <= ts]
+    return _f(max(rows, key=lambda r: int(r["time"]))["close"]) if rows else None
+
+
 def binance_candles(end: float, minutes: int, rest: str = BINANCE) -> History:
     """1-minute candles of Binance, which also say how much of the trade was buyers in a hurry."""
     got: dict[int, tuple] = {}
