@@ -1,0 +1,241 @@
+"""Public live data. No login, no keys. Every parser takes one raw message and returns what it says."""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import time
+import urllib.request
+from collections.abc import Callable
+from datetime import datetime
+
+import numpy as np
+
+from .forecast import History
+from .market import Mark, Quote, Trade
+from .options import LOT, Contract, parse_symbol
+
+log = logging.getLogger("btcopt")
+REST = "https://api.india.delta.exchange"
+SOCKET = "wss://public-socket.india.delta.exchange"
+PERP = "BTCUSD"
+BINANCE = "https://data-api.binance.vision"
+Event = Trade | Quote | Mark
+
+
+def _f(x) -> float:
+    try:
+        return float(x)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _when(x) -> float:
+    """Exchanges count time in seconds, milliseconds or microseconds, or write it out."""
+    if isinstance(x, str) and not x.replace(".", "").isdigit():
+        return datetime.fromisoformat(x.replace("Z", "+00:00")).timestamp()
+    v = float(x)
+    while v > 1e11:
+        v /= 1000
+    return v
+
+
+def delta(m: dict) -> list[Event]:
+    k = m.get("type", "")
+    if k in ("trades", "all_trades"):
+        role = m.get("r") or m.get("buyer_role")
+        if (m.get("sy") or m.get("symbol")) != PERP or role not in ("t", "m", "taker", "maker"):
+            return []
+        return [Trade("delta", _when(m.get("t") or m.get("timestamp")), _f(m.get("p") or m.get("price")), _f(m.get("s") or m.get("size")) * LOT, 1 if role[0] == "t" else -1)]
+    if k in ("ob_l1", "l1_orderbook"):
+        return [Quote(m.get("sy") or m.get("symbol"), _when(m.get("ts") or m.get("timestamp")), _f(m.get("bp") or m.get("best_bid")), _f(m.get("bs") or m.get("bid_qty")),
+                      _f(m.get("ap") or m.get("best_ask")), _f(m.get("as") or m.get("ask_qty")))]
+    if k in ("ticker", "v2/ticker"):
+        ts, spot = _when(m.get("ts") or m.get("timestamp")), _f(m.get("sp") or m.get("spot_price"))
+        if k == "v2/ticker":
+            return _old_ticker(m, ts, spot)
+        out: list[Event] = []
+        for d in m.get("d") or []:
+            s, q, iv, oi = d.get("s"), d.get("q") or [], d.get("qiv") or [], d.get("oi") or [None]
+            out.append(Mark(s, ts, spot, _f(iv[2]) or None if len(iv) > 2 else None, _f(oi[0])))
+            if len(q) >= 4:
+                out.append(Quote(s, ts, _f(q[2]), _f(q[3]), _f(q[0]), _f(q[1])))
+        return out
+    return []
+
+
+def _old_ticker(m: dict, ts: float, spot: float) -> list[Event]:
+    """The form that the REST address still uses."""
+    q, s = m.get("quotes") or {}, m.get("symbol")
+    return [Mark(s, ts, spot, _f(q.get("mark_iv") or m.get("mark_vol")) or None, _f(m.get("oi_contracts") or m.get("oi"))),
+            Quote(s, ts, _f(q.get("best_bid")), _f(q.get("bid_size")), _f(q.get("best_ask")), _f(q.get("ask_size")))]
+
+
+def binance(m: dict) -> list[Event]:
+    if m.get("e") != "aggTrade":
+        return []
+    return [Trade("binance", _when(m["T"]), _f(m["p"]), _f(m["q"]), -1 if m["m"] else 1)]      # m: the buyer was waiting, so the seller was in a hurry
+
+
+def bybit(m: dict) -> list[Event]:
+    if not str(m.get("topic", "")).startswith("publicTrade"):
+        return []
+    return [Trade("bybit", _when(d["T"]), _f(d["p"]), _f(d["v"]), 1 if d["S"] == "Buy" else -1) for d in m["data"]]
+
+
+def okx(m: dict) -> list[Event]:
+    if (m.get("arg") or {}).get("channel") != "trades" or "data" not in m:
+        return []
+    return [Trade("okx", _when(d["ts"]), _f(d["px"]), _f(d["sz"]) * 0.01, 1 if d["side"] == "buy" else -1) for d in m["data"]]      # one contract is 0.01 Bitcoin
+
+
+def deribit(m: dict) -> list[Event]:
+    if m.get("method") != "subscription":
+        return []
+    return [Trade("deribit", _when(d["timestamp"]), _f(d["price"]), _f(d["amount"]) / _f(d["price"]), 1 if d["direction"] == "buy" else -1) for d in m["params"]["data"]]
+
+
+def coinbase(m: dict) -> list[Event]:
+    if m.get("type") != "match":
+        return []
+    return [Trade("coinbase", _when(m["time"]), _f(m["price"]), _f(m["size"]), -1 if m["side"] == "buy" else 1)]       # side is the waiting order
+
+
+def kraken(m: dict) -> list[Event]:
+    if m.get("channel") != "trade" or m.get("type") != "update":
+        return []
+    return [Trade("kraken", _when(d["timestamp"]), _f(d["price"]), _f(d["qty"]), 1 if d["side"] == "buy" else -1) for d in m["data"]]
+
+
+TRADES = {
+    "binance": ("wss://data-stream.binance.vision/ws/btcusdt@aggTrade", [], binance, None),
+    "bybit": ("wss://stream.bybit.com/v5/public/linear", [{"op": "subscribe", "args": ["publicTrade.BTCUSDT"]}], bybit, {"op": "ping"}),
+    "okx": ("wss://ws.okx.com:8443/ws/v5/public", [{"op": "subscribe", "args": [{"channel": "trades", "instId": "BTC-USDT-SWAP"}]}], okx, "ping"),
+    "deribit": ("wss://www.deribit.com/ws/api/v2", [{"jsonrpc": "2.0", "id": 1, "method": "public/subscribe", "params": {"channels": ["trades.BTC-PERPETUAL.100ms"]}}], deribit, None),
+    "coinbase": ("wss://ws-feed.exchange.coinbase.com", [{"type": "subscribe", "product_ids": ["BTC-USD"], "channels": ["matches"]}], coinbase, None),
+    "kraken": ("wss://ws.kraken.com/v2", [{"method": "subscribe", "params": {"channel": "trade", "symbol": ["BTC/USD"], "snapshot": False}}], kraken, {"method": "ping"}),
+}
+
+
+# -- requests ------------------------------------------------------------------------------------
+def get(url: str, tries: int = 4) -> dict | list:
+    for n in range(tries):
+        try:
+            r = urllib.request.Request(url, headers={"User-Agent": "btc-options-live-paper", "Accept": "application/json"})
+            with urllib.request.urlopen(r, timeout=20) as f:
+                return json.loads(f.read())
+        except Exception as x:  # noqa: BLE001
+            if n == tries - 1:
+                raise ConnectionError(f"{url.split('?')[0]}: {x}") from x
+            time.sleep(1.5 * 2 ** n)
+    raise AssertionError
+
+
+def chain(rest: str = REST) -> tuple[list[Contract], list[Event]]:
+    """Every Bitcoin option that trades now, with its quotes."""
+    rows = get(f"{rest}/v2/tickers?contract_types=call_options,put_options&underlying_asset_symbols=BTC")["result"]
+    out, ev = [], []
+    for r in rows:
+        c = parse_symbol(r["symbol"])
+        if c:
+            out.append(c)
+            ev += _old_ticker(r, time.time(), _f(r.get("spot_price")))
+    return out, ev
+
+
+def candles(end: float, minutes: int, rest: str = REST) -> History:
+    """1-minute candles of the Delta perpetual, oldest first."""
+    got: dict[int, tuple] = {}
+    end = int(end)
+    a = end - minutes * 60
+    while a < end:
+        b = min(end, a + 1900 * 60)
+        for r in get(f"{rest}/v2/history/candles?resolution=1m&symbol={PERP}&start={a}&end={b}")["result"] or []:
+            got[int(r["time"])] = tuple(_f(r[k]) for k in ("open", "high", "low", "close", "volume"))
+        a = b
+    return _history(got, lambda v: (v[4] * LOT * v[3], None))
+
+
+def binance_candles(end: float, minutes: int, rest: str = BINANCE) -> History:
+    """1-minute candles of Binance, which also say how much of the trade was buyers in a hurry."""
+    got: dict[int, tuple] = {}
+    a, end = int(end - minutes * 60) * 1000, int(end) * 1000
+    while a < end:
+        rows = get(f"{rest}/api/v3/klines?symbol=BTCUSDT&interval=1m&limit=1000&startTime={a}")
+        if not rows:
+            break
+        for r in rows:
+            got[int(r[0]) // 1000] = (_f(r[1]), _f(r[2]), _f(r[3]), _f(r[4]), _f(r[7]), _f(r[10]))
+        a = int(rows[-1][0]) + 60_000
+    return _history(got, lambda v: (v[4], v[5]))
+
+
+def _history(got: dict[int, tuple], money: Callable) -> History:
+    now = time.time()
+    t = sorted(k for k in got if k + 60 <= now)          # the candle still forming comes from the live feed
+    v = [got[k] for k in t]
+    m = [money(x) for x in v]
+    buy = None if not m or m[0][1] is None else np.array([x[1] for x in m])
+    return History(np.array(t, float), *(np.array([x[i] for x in v], float) for i in range(4)), np.array([x[0] for x in m], float), buy)
+
+
+# -- sockets ---------------------------------------------------------------------------------------
+class Status:
+    def __init__(self) -> None:
+        self.state: dict[str, str] = {}
+        self.count: dict[str, int] = {}
+        self.last: dict[str, float] = {}
+        self.drops: dict[str, int] = {}
+
+
+async def listen(name: str, url: str, hello: list, parse: Callable[[dict], list[Event]], ping, out: Callable[[Event], None], st: Status,
+                 resubscribe: asyncio.Event | None = None, make_hello: Callable[[], list] | None = None) -> None:
+    """Keeps one connection alive for ever. A quiet or broken line is dropped and opened again."""
+    import websockets
+
+    wait = 1.0
+    while True:
+        try:
+            async with websockets.connect(url, open_timeout=20, max_size=2 ** 24, ping_interval=20, ping_timeout=20) as w:
+                for h in (make_hello() if make_hello else hello):
+                    await w.send(json.dumps(h))
+                st.state[name], asked = "connected", time.time()
+                while True:
+                    if resubscribe is not None and resubscribe.is_set():
+                        resubscribe.clear()
+                        for h in make_hello():
+                            await w.send(json.dumps(h))
+                    if ping and time.time() - asked > 20:
+                        asked = time.time()
+                        await w.send(ping if isinstance(ping, str) else json.dumps(ping))
+                    raw = await asyncio.wait_for(w.recv(), 60)
+                    st.last[name] = time.time()
+                    if raw == "pong":
+                        continue
+                    for e in _safely(parse, raw, name):
+                        st.count[name] = st.count.get(name, 0) + 1
+                        wait = 1.0
+                        out(e)
+        except asyncio.CancelledError:
+            raise
+        except Exception as x:  # noqa: BLE001
+            st.state[name] = f"reconnecting: {type(x).__name__} {str(x)[:80]}"
+            st.drops[name] = st.drops.get(name, 0) + 1
+            log.warning("%s: %s", name, st.state[name])
+            await asyncio.sleep(wait)
+            wait = min(60.0, wait * 2)
+
+
+def _safely(parse: Callable, raw, name: str) -> list[Event]:
+    try:
+        m = json.loads(raw)
+        return parse(m) if isinstance(m, dict) else []
+    except Exception as x:  # noqa: BLE001  one odd message must not stop a 12-hour run
+        log.warning("%s: message skipped: %r", name, x)
+        return []
+
+
+def delta_hello(expiries: list[str]) -> list[dict]:
+    names = [PERP] + [f"BTC-{e}" for e in expiries]
+    return [{"type": "enable_heartbeat"},
+            {"type": "subscribe", "payload": {"channels": [{"name": "trades", "symbols": [PERP]}, {"name": "ob_l1", "symbols": names}, {"name": "ticker", "symbols": names}]}}]

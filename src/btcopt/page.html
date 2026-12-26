@@ -1,0 +1,42 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Bitcoin options, live paper test</title>
+<style>
+:root{color-scheme:light;--bg:#eef0f2;--panel:#fff;--ink:#191919;--dim:#5f6468;--line:#dcdfe2;--up:#257de0;--down:#dc3c3d;--track:#e4e6e8;--good:#006c10}
+@media(prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#101112;--panel:#191919;--ink:#efefef;--dim:#a0a4a8;--line:#303336;--up:#519ced;--down:#eb6263;--track:#383838;--good:#53c556}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.45 system-ui,"Segoe UI",Roboto,sans-serif;font-variant-numeric:tabular-nums}
+header{display:flex;flex-wrap:wrap;gap:6px 26px;align-items:baseline;padding:12px 18px;background:var(--panel);border-bottom:1px solid var(--line)}h1{font-size:15px;margin:0}header strong{font-size:22px;letter-spacing:-.02em}
+main{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));gap:12px;padding:12px 18px 40px;max-width:1500px;margin:auto}section{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:14px 16px;min-width:0;overflow-x:auto}
+h2{font-size:13px;margin:0 0 10px}.a{grid-column:span 8}.b{grid-column:span 4}.w{grid-column:span 12}.h{grid-column:span 6}.dim{color:var(--dim);font-weight:400}.up{color:var(--up)}.down{color:var(--down)}
+table{border-collapse:collapse;width:100%;font-size:13px}th{font-weight:500;color:var(--dim);text-align:left}th,td{padding:5px 8px 5px 0;border-bottom:1px solid var(--line);vertical-align:top}tr:last-child td{border:0}.n{text-align:right;white-space:nowrap}
+.big{font-size:26px;font-weight:680;letter-spacing:-.02em}.bar{height:12px;border-radius:4px;background:var(--down);overflow:hidden;margin:8px 0}.bar i{display:block;height:100%;background:var(--up);border-right:2px solid var(--panel)}
+svg{display:block;width:100%;height:auto}svg text{fill:var(--dim);font-size:11px}
+@media(max-width:900px){main{grid-template-columns:minmax(0,1fr);padding:8px}main>section{grid-column:auto!important}}
+td{white-space:nowrap}#events td:last-child{white-space:normal}</style>
+<header><h1>Bitcoin options <span class="dim">live paper test</span></h1><strong id="px">–</strong><span id="left" class="dim"></span><span id="cash"></span><a href="/report" class="dim">Report so far</a></header>
+<main><section class="a"><h2>5-minute candles <span class="dim">the last one is still forming</span></h2><div id="chart"></div></section>
+<section class="b"><h2>Live odds: Bitcoin's next move</h2><div id="odds"></div></section>
+<section class="a"><h2>Where the orders are going <span class="dim">net buying against the usual trade</span></h2><div id="venues"></div></section>
+<section class="b"><h2>Right now</h2><div id="now"></div></section>
+<section class="w"><h2>Open trades</h2><div id="open"></div></section>
+<section class="w"><h2>Closed trades</h2><div id="closed"></div></section>
+<section class="w"><h2>What happened</h2><div id="events"></div></section></main>
+<script>
+const $=i=>document.getElementById(i),N=(x,d=0)=>x==null?"–":x.toLocaleString("en-IN",{minimumFractionDigits:d,maximumFractionDigits:d}),pc=(x,d=0)=>x==null?"–":(100*x).toFixed(d)+"%",
+rs=x=>x==null?"–":(x<0?"−":x>0?"+":"")+"₹"+N(Math.abs(x)),t=s=>new Date(s*1000).toLocaleTimeString("en-GB",{hour12:false,timeZone:"Asia/Kolkata"}),
+el=(n,a,...k)=>{const e=document.createElement(n);for(const[i,v]of Object.entries(a||{}))e.setAttribute(i,v);k.flat().forEach(x=>e.append(x??"–"));return e},
+cls=x=>x>0?"up":x<0?"down":"",arrow=s=>el("span",{class:cls(s)},s>0?"▲ Up":s<0?"▼ Down":"–"),put=(i,...k)=>$(i).replaceChildren(...k.flat()),
+table=(h,r,n)=>el("table",{},el("tr",{},h.map((x,i)=>el("th",n.includes(i)?{class:"n"}:{},x))),r.map(q=>el("tr",{},q.map((x,i)=>el("td",n.includes(i)?{class:"n"}:{},x))))),none=x=>el("p",{class:"dim"},x);
+function chart(v){const c=v.candles;if(!c.length)return;const W=960,H=320,lines=v.open.filter(p=>p.mode=="live"&&p.filled),all=c.flatMap(k=>[k[2],k[3]]);let hi=Math.max(...all),lo=Math.min(...all);const pad=(hi-lo)*.05;hi+=pad;lo-=pad;
+const y=p=>8+(H-30)*(hi-p)/(hi-lo),w=(W-80)/c.length;let s="";for(let i=0;i<5;i++){const p=lo+(hi-lo)*i/4;s+=`<text x="${W-74}" y="${y(p)+4}">${N(p)}</text><line x1="0" x2="${W-80}" y1="${y(p)}" y2="${y(p)}" stroke="var(--line)"/>`}
+c.forEach((k,i)=>{const x=i*w+w/2,u=k[4]>=k[1],f=u?"var(--up)":"var(--down)",last=i==c.length-1;s+=`<line x1="${x}" x2="${x}" y1="${y(k[2])}" y2="${y(k[3])}" stroke="${f}"/><rect x="${x-w*.35}" width="${w*.7}" y="${y(Math.max(k[1],k[4]))}" height="${Math.max(1,Math.abs(y(k[1])-y(k[4])))}" fill="${last?"var(--panel)":f}" stroke="${f}"/>`;if(i%15==7)s+=`<text x="${x}" y="${H-4}" text-anchor="middle">${t(k[0]).slice(0,5)}</text>`});
+const l=(p,n,q)=>{if(p>lo&&p<hi)s+=`<line x1="0" x2="${W-80}" y1="${y(p)}" y2="${y(p)}" stroke="${q}" stroke-dasharray="4 3"/><text x="4" y="${y(p)-4}">${n}</text>`};if(v.vwap)l(v.vwap,"VWAP","var(--dim)");lines.forEach(p=>{l(p.stop,p.setup+" stop","var(--down)");l(p.target,p.setup+" target","var(--up)")});
+$("chart").innerHTML=`<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Bitcoin 5-minute candles">${s}</svg>`}
+function draw(v){if(!v.now)return;$("px").textContent=N(v.price,1);const m=Math.max(0,v.ends-v.now);$("left").textContent=`${t(v.now)} IST, ${Math.floor(m/3600)} h ${Math.floor(m%3600/60)} min left`;$("cash").textContent=`Paper account ₹${N(v.cash)}`;chart(v);
+const p=v.odds.p;put("odds",el("div",{class:"big "+cls(Math.round(1e3*(p-.5)))},Math.abs(p-.5)<.01?"Even":p>.5?`Up ${pc(p)}`:`Down ${pc(1-p)}`),el("div",{class:"bar"},el("i",{style:`width:${100*p}%`})),
+table(["Evidence","Says","Multiplier","Right so far"],v.odds.table.map(k=>[k.name,arrow(k.says),"×"+k.multiplier.toFixed(2),`${k.right} of ${k.seen}`]),[2,3]),none(`Checked live ${v.odds.checks} times: right ${v.odds.right} of ${v.odds.with_view}.`));
+put("venues",table(["Exchange","","1 min","5 min","Net 5 min","Trades"],v.venues.map(k=>[k.name,k.kind,k.ready?el("span",{class:cls(k.push1)},pc(k.push1)):"warming up",k.ready?el("span",{class:cls(k.push5)},pc(k.push5)):"–","$"+N(k.net5/1000)+" k",N(k.trades)]),[2,3,4,5]),none(v.push5==null?"The first 15 minutes are used to learn what normal trade is.":`All together: ${pc(v.push1)} over 1 minute, ${pc(v.push5)} over 5 minutes, activity ${v.busy?.toFixed(1)}× normal.`));
+put("now",table(["",""],[...Object.entries(v.trends).map(([k,x])=>[k+" trend",x?arrow(x):"Sideways"]),["Average 5-minute range","$"+N(v.atr)],["Movement likely (yearly)",pc(v.vol.forecast,1)],["Movement options charge for",pc(v.vol.implied,1)],["Gaps in prices",v.gaps]],[1]));
+put("open",v.open.length?table(["Setup","Candle","Side","Option","Lots","Bought at","Stop","Target","Out by","Now"],v.open.map(q=>[q.setup,q.mode=="live"?"Live":"Finished",arrow(q.side),q.symbol,q.lots,q.filled?"$"+N(q.buy,1):"filling",N(q.stop),N(q.target),t(q.until).slice(0,5),el("span",{class:cls(q.net)},rs(q.net))]),[4,5,6,7,9]):none("None."));
+put("closed",v.closed.length?table(["Closed","Setup","Candle","Option","In","Out","Closed by","Before costs","Costs","Result"],[...v.closed].reverse().map(q=>[t(q.exit).slice(0,5),q.setup,q.mode=="live"?"Live":"Finished",q.symbol,"$"+N(q.buy,1),"$"+N(q.sell,1),q.reason,rs(q.gross),"₹"+N(q.costs),el("span",{class:cls(q.net)},rs(q.net))]),[4,5,7,8,9]):none("None yet."));
+put("events",table(["",""],[...v.events].reverse().slice(0,40).map(e=>[t(e.ts),e.text]),[]))}
+async function loop(){try{draw(await(await fetch("/data")).json())}catch(e){$("left").textContent="The program has stopped or is starting"}setTimeout(loop,1000)}loop()
+</script></html>

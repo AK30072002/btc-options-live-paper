@@ -1,0 +1,5 @@
+# Paper money only. Change a value here and start again.
+capital = 20000
+risk_per_trade = 500
+day_loss = 4000
+bench_after = 30

@@ -1,0 +1,34 @@
+"""Everything that can be changed. Paper money only: this program has no way to place an order."""
+from __future__ import annotations
+
+import tomllib
+from dataclasses import dataclass, fields
+from pathlib import Path
+
+
+@dataclass(slots=True)
+class Settings:
+    capital: float = 20_000.0          # rupees, paper money
+    risk_per_trade: float = 500.0      # rupees lost if the stop is hit
+    day_loss: float = 4_000.0          # rupees; no new trades after this
+    inr_per_usd: float = 85.0          # Delta Exchange India converts at a fixed rate
+    fee_rate: float = 0.0003           # of the Bitcoin value of the contract, each way
+    fee_cap: float = 0.035             # but never more than this share of the option price
+    gst: float = 0.18                  # on the fee
+    fill_delay: float = 1.0            # seconds between a decision and the paper fill
+    max_spread: float = 0.10           # bid-ask gap as a share of the option price
+    min_hours_left: float = 3.0        # never buy an option that expires sooner
+    expiries: int = 3                  # how many of the nearest expiries to choose from
+    bench_after: int = 30              # a setup that lost over this many results is only watched
+    history_days: int = 45             # 1-minute candles used to set the starting odds and the volatility forecast
+    data_dir: str = "data"
+
+    @classmethod
+    def load(cls, path: str | Path | None) -> "Settings":
+        if not path or not Path(path).exists():
+            return cls()
+        got = tomllib.loads(Path(path).read_text())
+        unknown = set(got) - {f.name for f in fields(cls)}
+        if unknown:
+            raise ValueError(f"unknown settings: {', '.join(sorted(unknown))}")
+        return cls(**got)
