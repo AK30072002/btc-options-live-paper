@@ -158,6 +158,7 @@ class Steps:
         goals = [g for g in goals if g >= need][:4] or ([need * 1.5] if k == "swing" else [])
         if not goals:
             self._n(f"{k}: no target worth its costs")
+            self.last[k] = m.now - REST[k] + 300                       # asked again in five minutes
             return None
         self.last[k] = m.now
         self.used.add(key)

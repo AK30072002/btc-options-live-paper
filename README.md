@@ -40,7 +40,7 @@ It uses as many hours of the account's included GitHub time as the test lasts. I
 4. Works out the live odds of the next move from eight pieces of evidence. The weights start from 45 days of history and change with every live result.
 5. Follows the complete order books of Delta and Bybit, and what happens to large waiting orders.
 6. Asks whether price goes anywhere. If not, it waits.
-7. Asks the three setups of the account, four locks, the wall test and momentum, and four older ones: day trend, order flow, large orders, and failed breakout.
+7. Climbs down the timeframes for the account: 1-hour and 4-hour trend, 15-minute setup, 5-minute entry, or 1 minute for scalps. Follows seven older setups beside it: four locks, the wall test, momentum, day trend, order flow, large orders, and failed breakout.
 8. For a signal, checks that calls and puts agree on the price, prices the options and takes the one with the best average result for its risk. A trade whose costs are too large for its target is skipped.
 9. One second later, puts a paper order between bid and ask and waits up to 60 seconds. It counts as bought only if the asking price comes down to it or sellers really trade at that price. If not, there is no trade.
 
@@ -62,6 +62,22 @@ The same rules also run on finished 5-minute candles, without touching the accou
 
 Change them in `config/settings.toml`.
 
+## The base: every trade climbs down the timeframes
+
+All on candles that are still forming. Only these three count in the account.
+
+| Step | Timeframe | Question |
+|---|---|---|
+| Trend | 1 hour and 4 hours | Up, down or sideways? With a trend only trades that go with it. Sideways only from the edge of the range back inside |
+| Setup | 15 minutes | Does at least one idea from the videos and reels see a setup? Sweep, 0.618 pullback with a fair value gap, pullback to the average, a level that holds, a zone of large orders, heavy orders that do not move price, a held wall, a range that breaks, nine candles in a row. Sideways two must agree |
+| Entry | 5 minutes | Does price break the previous 5-minute candle our way, with orders behind it? |
+
+- **15m setup, 5m entry** risks ₹500. The target is a level of the 1- or 4-hour chart and may be up to three days away. For every expiry the system works out the chance of getting there before the option ends, the premium and the delta, and takes the best pair of contract and target. Below a 20% chance there is no trade. The target then stays fixed. The option is sold an hour before it ends at the latest.
+- **5m setup, 1m entry** risks ₹250. It steps in when the 5 minutes have not confirmed for a quarter of an hour.
+- **Small trade in a pullback** risks ₹200. While the 15 minutes run far ahead of their average and the 5 minutes turn, it goes against them back to the average. The main trade stays open.
+
+A swing trade is closed early when both the 15-minute and the 1-hour trend turn against it. The setups below are followed beside the account.
+
 ## First question: does price go anywhere?
 
 | Pace | How it is measured, on the live price | What happens |
@@ -78,7 +94,7 @@ The two older setups of the account also run in their earlier form, without wait
 
 With a move that is moving or running, when net orders of one and five minutes on all exchanges are behind it. The stop is at least one average 5-minute range away, the target four stops away or as far as three hours usually reach. It is not closed when momentum fades: on 12 years of NIFTY minutes that took most of the gain away. Once a trade is three stop distances ahead, it may give back one and a half.
 
-## First setup of the account: four locks
+## Followed: four locks
 
 Built from eight reels and our own live order flow.
 
@@ -91,7 +107,7 @@ Built from eight reels and our own live order flow.
 
 Place and orders must both be open, and at least one of the other two. Gold and silver move together, so their risk is counted as one.
 
-## Second setup of the account: the wall test
+## Followed: the wall test
 
 Built from three more reels: the liquidity heatmap, "a level, heavy orders into it, price doesn't move", and put-call parity.
 
@@ -105,7 +121,7 @@ A wall is at least four times what usually waits beside it, and it must have bee
 
 An option is not bought if it breaks ranks with the others: call minus put plus strike must be the same for every strike.
 
-## Both setups
+## Targets
 
 The target must be worth the trip, at least five times the costs, and within reach, at most 1.2 times what the forecast expects of three hours. The trades of 26 December aimed twice as far.
 

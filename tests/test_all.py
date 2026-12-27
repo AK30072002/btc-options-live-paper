@@ -22,6 +22,7 @@ from btcopt.options import LOT, YEAR, Contract, best_contract, endings, fee, imp
 from btcopt.settings import Settings
 from btcopt.pace import Pace, pace
 from btcopt.setups import Moment, Signal, Watcher, block, day_trend, locks, momentum, order_flow, sweep, wall
+from btcopt.steps import Setup, Steps, View, confirmed, trend
 from btcopt.sim import Market, history, play, play_all
 from btcopt.together import Book, _twins, markdown_all
 from btcopt.walls import Eye, Seen, Stuck, Wall, stuck
@@ -524,7 +525,7 @@ def test_the_real_command_against_a_stand_in_exchange(tmp_path, monkeypatch):
     run, s = asyncio.run(main())
     rest.shutdown()
     names = [x[1]["symbols"] for x in asked]
-    assert {n[0] for n in names} == {"BTCUSD", "XAUTUSD", "SILVERUSD"} and {len(n) for n in names if n[0] == "BTCUSD"} == {4} and {len(n) for n in names if n[0] != "BTCUSD"} == {1}
+    assert {n[0] for n in names} == {"BTCUSD", "XAUTUSD", "SILVERUSD"} and {len(n) for n in names if n[0] == "BTCUSD"} == {5} and {len(n) for n in names if n[0] != "BTCUSD"} == {1}
     assert began[0] == began[1] and states == [False, True] and run.faults == 0 and run.shift == pytest.approx(40, abs=1) and sent == []
     for k, en in run.engines.items():
         assert en.start_odds.checks > 2000 and en.price and en.levels and en.levels[0] < en.levels[1] < en.levels[2] and s["markets"][k]["covered"] > .5, k
@@ -914,3 +915,79 @@ def test_profit_is_protected_and_staying_is_followed():
     assert not p.exit_due
     d.guard(p, T0 + 95, 90_000 + 1.6 * risk)
     assert p.exit_due and p.reason == "profit protected" and [x.mode for x in d.live if x.id != p.id] == ["held"]
+
+
+# -- the base: 1h and 4h trend, 15m setup, 5m entry, 1m for scalps ------------------------------------------------------------
+def view(prices, seconds, atr=100.0, way=0, age=.5, last=None):
+    """Candles that close at these prices; `last` is (open, high, low, close) of the forming one."""
+    c = [Candle(int(T0) + seconds * k, o, max(o, p) + 5, min(o, p) - 5, p) for k, (o, p) in enumerate(zip([prices[0], *prices], prices))]
+    c.append(Candle(int(T0) + seconds * len(prices), *(last or (prices[-1], prices[-1] + 5, prices[-1] - 5, prices[-1]))))
+    return View(c, atr, way, c[-1].close - way * 60, c[-1].close - way * 160, seconds, age)
+
+
+def climbing(**k):
+    """1 hour and 15 minutes up; the 15-minute candle that is forming took out the last low and came back; price breaks the last 5-minute high."""
+    up = [89_000.0 + 40 * n for n in range(26)]
+    d = dict(tf={"4h": view(up, 14400, way=1), "1h": view([*up[:20], 91_200.0, 90_700.0, 90_300.0, 90_100.0], 3600, way=1), "15m": view([*up[:-1], 90_010.0], 900, 150.0, 1, last=(90_010, 90_030, 89_900, 90_000)),
+                 "5m": view([89_990.0, 89_960.0, 89_940.0, 89_950.0], 300, last=(89_950, 90_002, 89_945, 90_000)), "1m": view([89_950.0, 89_960.0, 89_970.0, 89_975.0], 60, 40.0, last=(89_975, 90_001, 89_974, 90_000))}, now15=.2, cost=20.0)
+    return moment(**{**d, **k})
+
+
+def test_the_large_timeframes_say_trend_or_sideways():
+    assert trend(climbing()).side == 1
+    tf = climbing().tf
+    assert trend(climbing(tf={**tf, "4h": replace(tf["4h"], trend=-1)})).side == 0 and trend(climbing(tf={**tf, "1h": replace(tf["1h"], trend=0)})).side == 0
+    flat = trend(climbing(tf={**tf, "15m": view([90_000.0 + 60 * (-1) ** n for n in range(26)], 900, 150.0, 1)}))
+    assert flat.side == 0 and "went nowhere" in flat.why
+
+
+def test_a_15_minute_setup_waits_for_the_5_minute_entry():
+    s, m = Steps(), climbing()
+    wait = climbing(tf={**m.tf, "5m": view([89_990.0, 90_050.0, 90_060.0, 90_040.0], 300, last=(90_040, 90_042, 89_990, 90_000))})
+    assert s.look(wait) == [] and s.setup.side == 1 and "15m sweep of the last low" in s.setup.why and "waiting for the 5m entry" in s.now
+    x, = s.look(replace(m, now=T0 + 60))
+    assert (x.setup, x.side, x.share) == ("swing", 1, 1.0) and x.stop < 89_895 and x.goals == tuple(sorted(x.goals)) and x.hold == 72 * 3600 and x.why.endswith("5m entry")
+    assert min(x.goals) >= 2 * (90_000 - x.stop) and s.setup is None
+    assert not confirmed(replace(m, push5=-.2), m.tf["5m"], 1) and not confirmed(m, m.tf["5m"], -1)
+
+
+def test_without_a_5_minute_entry_it_steps_down_to_1_minute():
+    s, m = Steps(), climbing()
+    five = view([90_060.0, 90_055.0, 90_050.0, 90_040.0], 300, last=(90_040, 90_042, 89_960, 90_000))               # no break, but its own sweep of the last low
+    five.c[-2] = replace(five.c[-2], low=89_990.0)
+    m = climbing(tf={**m.tf, "5m": five}, marks=[(90_260.0, "yesterday's value area high")])
+    assert s.look(m) == [] and s.look(replace(m, now=T0 + 600)) == [] and not s.setup.moved
+    x, = s.look(replace(m, now=T0 + 901))
+    assert (x.setup, x.share) == ("scalp", .5) and x.goals[0] == 260 and x.why.endswith("1m entry") and s.count["stepped down to 1m"] == 1
+    assert s.look(replace(m, now=T0 + 3700)) == [] and (s.setup is None or s.setup.since > T0)                          # an old setup is dropped
+
+
+def test_a_small_trade_against_a_run_that_is_far_ahead():
+    s, m = Steps(), climbing()
+    q = view([88_500.0 + 40 * n for n in range(26)], 900, 150.0, 1, last=(89_900, 90_060, 89_890, 90_000))
+    five = view([89_900.0, 89_950.0, 90_000.0, 90_020.0], 300, last=(90_020, 90_060, 89_995, 90_000))                      # took out the last high and came back
+    one = view([90_050.0, 90_040.0, 90_030.0, 90_020.0], 60, 40.0, last=(90_020, 90_021, 89_998, 90_000))
+    m = climbing(tf={**m.tf, "15m": replace(q, fast=89_700.0), "5m": five, "1m": one}, push1=-.3, push5=.2, now15=-.2, evidence={})
+    x = next(x for x in s.look(m) if x.setup == "pullback")
+    assert (x.side, x.share) == (-1, .4) and x.stop > 90_060 and x.goals == (300.0,) and x.hold == 5400
+
+
+def test_the_contract_is_chosen_by_delta_premium_and_the_time_to_the_target():
+    d, c = Desk(asking()), quoted(.45, T0)
+    d.cfg.wait = 60.0
+    d.move = lambda a, b: .45 * math.sqrt((b - a) / YEAR)
+    s = Signal("swing", 1, 89_700.0, 91_000.0, 72 * 3600, 0.0, "x", goals=(1_000.0, 1_600.0, 9_000.0))
+    p = d.decide(s, "live", T0, 90_000.0, 90_000.0, .004, c)
+    got = next(x for x in c if x.symbol == p.symbol)
+    assert p.target - 90_000 in (1_000, 1_600) and p.until <= got.expiry - 3600 and "chance of the target" in p.note and "delta +0." in p.note and "premium $" in p.note
+    assert d.decide(replace(s, setup="scalp", goals=(9_000.0,)), "live", T0, 90_000.0, 90_000.0, .004, c) is None and "too far" in d.why
+    a, b = (Desk(asking()) for _ in range(2))
+    a.move = b.move = d.move
+    full, half = (k.decide(replace(s, share=w), "live", T0, 90_000.0, 90_000.0, .004, c) for k, w in ((a, 1.0), (b, .5)))
+    assert half.risk <= .55 * full.risk
+
+
+def test_steps_survive_a_hand_over():
+    s = Steps(Setup(1, 5.0, ["x"], 7.0, 3.0, True), {"swing": 4.0}, {3.0}, {"pullbacks": 2})
+    t = Steps.load(json.loads(json.dumps(s.dump())))
+    assert t.setup == s.setup and t.last == s.last and t.used == s.used and t.count == s.count
