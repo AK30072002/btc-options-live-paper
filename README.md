@@ -1,6 +1,6 @@
 # Bitcoin, gold and silver: live-candle paper test
 
-Watches three markets live, decides **inside the candle that is still forming**, and paper-trades one account of ₹20,000. Bitcoin is traded through the option chain of Delta Exchange India, gold and silver through its perpetual futures (`XAUTUSD`, `SILVERUSD`). It uses public prices only: no login, no API key, and no code that can place an order.
+Watches three markets live, decides **inside the candle that is still forming**, and paper-trades one account of ₹50,000. Bitcoin is traded through the option chain of Delta Exchange India, gold and silver through its perpetual futures (`XAUTUSD`, `SILVERUSD`). It uses public prices only: no login, no API key, and no code that can place an order.
 
 It is separate from the NIFTY 50 system.
 
@@ -30,6 +30,12 @@ For power cuts: open **Actions**, then **Live paper test**, then **Run workflow*
 
 It uses as many hours of the account's included GitHub time as the test lasts. It is meant for single tests like this one, not for running all year.
 
+### The one-week test
+
+**One-week live paper test** runs for 168 hours in parts of four hours. Each part starts the next one from the same version of the code, so the rules cannot change on the way. It can move between GitHub's computers and your own server: cancel the part that runs, then start the workflow again with the same name of the test and the other place. The account carries on where it was, and the break is shown as a gap.
+
+Gold and silver open no new trades while their main market in New York is closed (in winter from Saturday 3:30 AM to Monday 4:30 AM in India, and 3:30 to 4:30 AM each day). Funding payments of their futures are not counted.
+
 `btc demo` shows the same thing on made-up prices, in about a minute.
 
 ## What it does each second
@@ -56,8 +62,8 @@ The same rules also run on finished 5-minute candles, without touching the accou
 | Fee, Bitcoin options | 0.03% of the Bitcoin value each way, at most 3.5% of the option price, plus 18% GST |
 | Fee, gold and silver | 0.01% each way, plus 18% GST |
 | Rupees per dollar | 85, Delta India's fixed rate |
-| Risk per trade | ₹500, and ₹1,000 in all open trades together |
-| Day's loss limit | ₹4,000; later trades are only followed |
+| Risk per trade | ₹1,250 (2.5%), and ₹2,500 in all open trades together |
+| Day's loss limit | ₹10,000; later trades are only followed |
 | Stop | at least three times the costs away |
 
 Change them in `config/settings.toml`.
@@ -69,12 +75,14 @@ All on candles that are still forming. Only these three count in the account.
 | Step | Timeframe | Question |
 |---|---|---|
 | Trend | 1 hour and 4 hours | Up, down or sideways? With a trend only trades that go with it. Sideways only from the edge of the range back inside |
-| Setup | 15 minutes | Does at least one idea from the videos and reels see a setup? Sweep, 0.618 pullback with a fair value gap, pullback to the average, a level that holds, a zone of large orders, heavy orders that do not move price, a held wall, a range that breaks, nine candles in a row. Sideways two must agree |
+| Setup | 15 minutes | Is there a setup with a clear reason? A sweep, heavy orders that do not move price, a held wall, a range that breaks, or the return to a broken high or low of the 1- or 4-hour chart. Sideways two ideas must agree |
 | Entry | 5 minutes | Does price break the previous 5-minute candle our way, with orders behind it? |
 
-- **15m setup, 5m entry** risks ₹500. The target is a level of the 1- or 4-hour chart and may be up to three days away. For every expiry the system works out the chance of getting there before the option ends, the premium and the delta, and takes the best pair of contract and target. Below a 20% chance there is no trade. The target then stays fixed. The option is sold an hour before it ends at the latest.
-- **5m setup, 1m entry** risks ₹250. It steps in when the 5 minutes have not confirmed for a quarter of an hour.
-- **Small trade in a pullback** risks ₹200. While the 15 minutes run far ahead of their average and the 5 minutes turn, it goes against them back to the average. The main trade stays open.
+**The reason comes first.** Test 500 random ideas and a few will look brilliant by luck. So a trade needs somebody on the other side who has to trade: stop-losses that were forced out, traders who pushed and are stuck, a wrong side that must get out. Chart patterns (0.618 pullback, pullback to the average, nine candles in a row, levels, zones) may support a setup but never start one. The report shows which reason started each trade and how many setups were passed over.
+
+- **15m setup, 5m entry** risks ₹1,250. The target is a level of the 1- or 4-hour chart and may be up to three days away. For every expiry the system works out the chance of getting there before the option ends, the premium and the delta, and takes the best pair of contract and target. Below a 20% chance there is no trade. The target then stays fixed. The option is sold an hour before it ends at the latest.
+- **5m setup, 1m entry** risks ₹625. It steps in when the 5 minutes have not confirmed for a quarter of an hour.
+- **Small trade in a pullback** risks ₹500. While the 15 minutes run far ahead of their average and the 5 minutes sweep the last high or low and turn, it goes against them back to the average. The main trade stays open.
 
 A swing trade is closed early when both the 15-minute and the 1-hour trend turn against it. The setups below are followed beside the account.
 

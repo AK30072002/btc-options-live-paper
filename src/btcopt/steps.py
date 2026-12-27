@@ -1,7 +1,8 @@
 """The base of the system: every trade climbs down the timeframes, on candles that are still forming.
 
 1 hour and 4 hours     trend or sideways. Trades go with the trend; sideways, only from the edge of the range back inside.
-15 minutes             the setup. All the ideas from the videos and reels are looked for here.
+15 minutes             the setup. All the ideas from the videos and reels are looked for here. At least one must have a clear reason: somebody
+                       on the other side who has to trade. A chart pattern may support a setup but never starts one.
 5 minutes              the entry: price breaks the previous 5-minute candle our way, with orders behind it.
 
 swing      a 15-minute setup confirmed on 5 minutes. The target is a level of the 1- or 4-hour chart, days away if need be, but it must be
@@ -20,6 +21,15 @@ from .setups import Moment, Signal, block
 GO, SOON, OLD = 900.0, 3600.0, 72 * 3600.0       # seconds: when to step down, how long a setup waits, how long a swing may last
 SHARE = {"swing": 1.0, "scalp": 0.5, "pullback": 0.4}
 REST = {"swing": 1800.0, "scalp": 900.0, "pullback": 1800.0}
+DAY = 86400.0                                    # a price that was traded may be traded again after this long
+# Who is on the other side, and why must they trade? Every other idea is a chart pattern or a level.
+REASONS = {"sweep of the last": "stop-losses were forced out", "did not move price": "those who pushed are stuck", "waiting order held": "somebody large took them all",
+           "left its range": "the wrong side has to get out", "return to the broken": "those who sold the break are stuck"}
+
+
+def because(why: str) -> list[str]:
+    """The ideas in a text that have a clear reason."""
+    return [k for k in REASONS if k in why]
 
 
 @dataclass(slots=True)
@@ -79,8 +89,29 @@ def _sweep(c: list[Candle], side: int, price: float, atr: float) -> float | None
     return None
 
 
+def _returned(m: Moment, v: View, side: int) -> tuple[float, str] | None:
+    """The old ceiling is the new floor (reel "liquidity walls"): price closed beyond a turning point of the 4- or 1-hour chart, left it, and is back at it now."""
+    a, p, done = v.atr, m.price, v.c[:-1]
+    tip = min(x.low for x in v.c[-2:]) if side > 0 else max(x.high for x in v.c[-2:])
+    for k in ("4h", "1h"):
+        b = m.tf[k].c[:-1]
+        hi, lo = ideas._pivots([x.high for x in b], [x.low for x in b])
+        for i in reversed(hi if side > 0 else lo):
+            x = b[i].high if side > 0 else b[i].low
+            if not 0 < side * (p - x) <= 0.8 * a or side * (tip - x) > 0.25 * a:
+                continue                                             # not at it
+            n = next((n for n in range(len(done) - 1, -1, -1) if side * (done[n].close - x) <= 0), None)      # the last close on the old side
+            if n is None or len(done) - n < 3 or done[n].start < b[i].start + m.tf[k].seconds:
+                continue
+            after = done[n + 1:]
+            far = max(side * ((c.high if side > 0 else c.low) - x) for c in after)
+            if far >= a and side * (after[0].close - x) >= 0.1 * a and min(side * ((c.low if side > 0 else c.high) - x) for c in [*after[1:], v.c[-1]]) >= -0.3 * a:
+                return x - side * 0.3 * a, f"return to the broken {k} {'high' if side > 0 else 'low'}"
+    return None
+
+
 def find(m: Moment, v: View, side: int, name: str) -> tuple[float, list[str]] | None:
-    """Every idea that sees a setup on this timeframe for this side, and the price that would prove them wrong."""
+    """Every idea that sees a setup on this timeframe for this side, those with a clear reason first, and the price that would prove them wrong."""
     a, p, seen = v.atr, m.price, []
     low = lambda n: min(x.low for x in v.c[-n:]) if side > 0 else max(x.high for x in v.c[-n:])  # noqa: E731
     k = ideas.pocket(v.c, p, a)
@@ -89,6 +120,9 @@ def find(m: Moment, v: View, side: int, name: str) -> tuple[float, list[str]] | 
     tip = _sweep(v.c, side, p, a)
     if tip is not None:
         seen.append((tip, f"{name} sweep of the last {'low' if side > 0 else 'high'}"))
+    back = _returned(m, v, side) if name == "15m" else None
+    if back:
+        seen.append(back)
     if v.trend == side and v.fast and v.slow and side * (low(2) - v.fast) <= 0.1 * a and side * (p - v.slow) > 0 and side * (p - v.fast) <= 0.6 * a:
         seen.append((v.slow - side * 0.2 * a, f"{name} pullback to its average"))
     at = [(abs(low(2) - x), x, t) for x, t in m.marks if side * (p - x) > 0 and abs(low(2) - x) <= 0.25 * a and side * (p - x) <= 0.8 * a and "large orders" not in t]
@@ -111,7 +145,7 @@ def find(m: Moment, v: View, side: int, name: str) -> tuple[float, list[str]] | 
     if not ok or ok == [x for x in ok if x[1].startswith("nine")]:
         return None
     edges = sorted((side * (p - e), e) for e, _ in ok)
-    return edges[len(edges) // 2][1], [t for _, t in ok]
+    return edges[len(edges) // 2][1], sorted((t for _, t in ok), key=lambda t: not because(t))
 
 
 def confirmed(m: Moment, v: View, side: int) -> bool:
@@ -141,7 +175,8 @@ def levels(m: Moment, side: int) -> list[float]:
 class Steps:
     setup: Setup | None = None
     last: dict[str, float] = field(default_factory=dict)
-    used: set[float] = field(default_factory=set)
+    used: dict[float, float] = field(default_factory=dict)      # price areas that were traded, and when
+    passed: float = 0.0                                          # the latest area that had only a chart pattern
     count: dict[str, int] = field(default_factory=dict)
     now: str = ""
 
@@ -161,7 +196,7 @@ class Steps:
             self.last[k] = m.now - REST[k] + 300                       # asked again in five minutes
             return None
         self.last[k] = m.now
-        self.used.add(key)
+        self.used[key] = m.now
         return Signal(k, side, m.price - side * risk, m.price + side * goals[0], hold, 0.0, why, key, share=SHARE[k], goals=tuple(goals))
 
     def look(self, m: Moment) -> list[Signal]:
@@ -212,7 +247,12 @@ class Steps:
             if f is None or (not t.side and len(f[1]) < 2):
                 continue
             key = float(round(side * f[0] / max(q.atr, 1e-9), 0))
-            if key in self.used:
+            if m.now - self.used.get(key, -1e12) < DAY:
+                continue
+            if not any(because(x) for x in f[1]):
+                if key != self.passed:
+                    self.passed = key
+                    self._n("chart pattern only")
                 continue
             self._n("15m setups")
             return Setup(side, f[0], f[1], m.now, key)
@@ -224,16 +264,15 @@ class Steps:
         if far < 1.0 * q.atr or (m.pace and m.pace.state == "fast" and m.pace.runs(-side)):
             return []
         tip = _sweep(five.c, side, m.price, five.atr)
-        if tip is None and m.tired != side or not confirmed(m, one, side):
+        if tip is None or not confirmed(m, one, side):
             return []
-        edge = tip if tip is not None else (min(c.low for c in five.c[-3:]) if side > 0 else max(c.high for c in five.c[-3:]))
         self._n("pullbacks")
-        x = self._signal(m, "pullback", side, edge, 0.8 * m.atr, [far], 5400.0, f"{t.why}; 15m ran {far / q.atr:.1f} ranges ahead of its average and the 5m turned; 1m entry", round(m.now / 60) + 0.7)
+        x = self._signal(m, "pullback", side, tip, 0.8 * m.atr, [far], 5400.0, f"{t.why}; 15m ran {far / q.atr:.1f} ranges ahead of its average, 5m sweep of the last {'low' if side > 0 else 'high'}; 1m entry", round(m.now / 60) + 0.7)
         return [x] if x else []
 
     def dump(self) -> dict:
-        return dict(last=self.last, used=sorted(self.used), count=self.count, setup=None if self.setup is None else [getattr(self.setup, k) for k in Setup.__slots__])
+        return dict(last=self.last, used=sorted(self.used.items()), count=self.count, passed=self.passed, setup=None if self.setup is None else [getattr(self.setup, k) for k in Setup.__slots__])
 
     @classmethod
     def load(cls, d: dict) -> "Steps":
-        return cls(Setup(*d["setup"]) if d.get("setup") else None, d["last"], set(d["used"]), d["count"])
+        return cls(Setup(*d["setup"]) if d.get("setup") else None, d["last"], {k: t for k, t in d["used"]}, d.get("passed", 0.0), d["count"])

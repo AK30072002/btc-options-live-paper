@@ -1,7 +1,8 @@
 # Paper money only. Change a value here and start again.
-capital = 20000
-risk_per_trade = 500
-day_loss = 4000
+capital = 50000
+risk_per_trade = 1250       # 2.5% of the fund; a scalp half of it, a pullback trade two fifths
+risk_together = 2500
+day_loss = 10000
 bench_after = 30
 
 # An order waits this many seconds between bid and ask. If nobody sells to it, there is no trade. 0 pays the asking price.

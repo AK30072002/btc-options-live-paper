@@ -3,6 +3,10 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+
+NEW_YORK = ZoneInfo("America/New_York")
 
 VENUES = {"delta": "Delta India", "binance": "Binance", "bybit": "Bybit", "okx": "OKX", "deribit": "Deribit", "coinbase": "Coinbase", "kraken": "Kraken"}
 FUTURES = ("delta", "bybit", "okx", "deribit")      # these trade the perpetual future; the others trade real Bitcoin
@@ -31,6 +35,15 @@ GOLD = Asset("GOLD", "Gold", "XAUTUSD", 0.001, 0.01, (("delta", "Delta India, XA
 SILVER = Asset("SILVER", "Silver", "SILVERUSD", 0.1, 0.01, (("delta", "Delta India, silver"), ("slvon", "Delta India, SLVON"), ("bybit", "Bybit"), ("okx", "OKX"), ("deribit", "Deribit")),
                ("delta", "slvon", "bybit", "okx", "deribit"), rate=0.0001, rough_cost=0.0007, digits=2)
 ASSETS = {a.key: a for a in (BTC, GOLD, SILVER)}
+HOLIDAYS = {(1, 1), (12, 25)}                       # days on which New York does not trade metals
+
+
+def metals_open(ts: float) -> bool:
+    """Gold and silver have their main market in New York: Sunday 18:00 to Friday 17:00 there, with an hour off each day. In winter Monday 4:30 to Saturday 3:30 in India.
+    Delta's contracts trade on at the weekend, but nobody large stands behind the price then."""
+    t = datetime.fromtimestamp(ts, NEW_YORK)
+    d = t.date() + timedelta(days=t.hour >= 18)      # the trading day begins in the evening
+    return t.hour != 17 and d.weekday() < 5 and (d.month, d.day) not in HOLIDAYS
 STEP = 5                                             # seconds per flow bucket
 
 

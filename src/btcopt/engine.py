@@ -12,7 +12,7 @@ from . import ideas
 from .desk import BESIDE, GONE, Desk
 from .feeds import Event
 from .forecast import History, Start, VolForecast, fit_start, frames_say, sign
-from .market import BTC, Asset, Board, Candle, Depth, Frame, Mark, OptionTrade, Quote, Trade, Zone
+from .market import BTC, Asset, Board, Candle, Depth, Frame, Mark, OptionTrade, Quote, Trade, Zone, metals_open
 from .odds import KEYS, LiveOdds
 from .pace import Pace, pace, say
 from .options import YEAR, Contract, both_sides, implied, parity, parse_symbol
@@ -45,6 +45,7 @@ class Engine:
         self.gaps: list[tuple[float, float]] = []
         self.live_eye, self.closed_eye = Watcher(), Watcher()
         self.old_eye = Watcher(("locks", "wall"))  # the same two setups as they were before they learned to wait
+        self.is_open = (lambda now: True) if asset.options else metals_open      # may new trades begin?
         self.steps = Steps()                       # the base: trend, setup, entry
         self.desk.move = lambda a, b: self.vol.move(a, b, self.price)
         self.paced: dict[str, int] = {}            # minutes in each pace
@@ -313,6 +314,10 @@ class Engine:
             return
         self.odds.follow(now, m.price, m.atr)
         self._burst(now, "live", 60)
+        if not self.is_open(now):
+            self.steps.now = "the main market in New York is closed, so nothing is traded"
+            self._guard(now, m)
+            return
         for s in [*(self.steps.look(m) if len(m.tf) == len(FRAMES) else []), *self.live_eye.look(m)]:
             self._follow(s, m)
             p = self._take(s, "live", m)
@@ -354,7 +359,7 @@ class Engine:
             fresh = Watcher().look(m)
             p.agreed = any(s.setup == p.setup and s.side == side for s in fresh)
         self._check.clear()
-        for s in self.closed_eye.look(m):
+        for s in self.closed_eye.look(m) if self.is_open(now) else []:
             self._take(s, "closed", m)
         self._turned(now, "closed", m)
 

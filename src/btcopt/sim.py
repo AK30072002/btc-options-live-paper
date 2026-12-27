@@ -112,6 +112,7 @@ def play_all(cfg: Settings, hours: float, edge: float, seed: int, folder: Path |
     """All markets of the settings together, each made up on its own."""
     b, ms = Book(cfg), {}
     for i, (k, en) in enumerate(b.engines.items()):
+        en.is_open = lambda now: True              # made-up prices know no weekend
         spot, vol = {"BTC": (90_000.0, 0.45), "GOLD": (3_600.0, 0.18), "SILVER": (43.0, 0.35)}[k]
         m = ms[k] = Market(start, seed * 10 + i, edge, spot, vol, asset=en.asset)
         h = history(start, days * 1440, m.spot, m.rng, m.vol, edge * 0.35)

@@ -1,0 +1,75 @@
+# One long live paper test. It runs in parts of 4 hours and starts the next part itself, always from the version it was started with.
+# Public prices only: no login, no keys, no orders. It can go on from GitHub's computers to your own server and back.
+name: One-week live paper test
+
+on:
+  workflow_dispatch:
+    inputs:
+      test:
+        description: Name of the test. The same name carries on, a new name begins again
+        required: true
+      hours:
+        description: How many hours, for a new test
+        default: "168"
+      where:
+        description: Where to run
+        type: choice
+        options: [github, server]
+        default: github
+      failed:
+        description: Leave this as it is
+        default: "0"
+
+permissions:
+  contents: write        # to put the report in the branch "results"
+  actions: write         # to start the next part
+
+concurrency:
+  group: week            # one part at a time
+
+jobs:
+  part:
+    name: ${{ inputs.test }}
+    runs-on: ${{ inputs.where == 'server' && 'self-hosted' || 'ubuntu-24.04-arm' }}
+    timeout-minutes: 290
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -m venv .venv && .venv/bin/pip install -q .
+      - id: run
+        run: |
+          git config user.name "AJAIKRISHNA V A"
+          git config user.email "ajaikrishna15718@gmail.com"
+          .venv/bin/btc run --hours "$HOURS" --part 4 --tag "$TEST" --port 0 --send 15 --push
+        env:
+          HOURS: ${{ inputs.hours }}
+          TEST: ${{ inputs.test }}
+      - if: ${{ !cancelled() }}
+        run: cat "data/runs/$TEST/README.md" >> "$GITHUB_STEP_SUMMARY" || true
+        env:
+          TEST: ${{ inputs.test }}
+      - name: Start the next part
+        if: ${{ !cancelled() }}
+        env:
+          TOKEN: ${{ github.token }}
+          TEST: ${{ inputs.test }}
+          HOURS: ${{ inputs.hours }}
+          WHERE: ${{ inputs.where }}
+          BEFORE: ${{ inputs.failed }}
+          WENT: ${{ steps.run.outcome }}
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, sys, time, urllib.request
+          e = os.environ
+          at = pathlib.Path("data/runs", e["TEST"], "state.json")
+          if at.exists() and json.loads(at.read_text())["over"]:
+              sys.exit(print("The test is over."))
+          failed = 0 if e["WENT"] == "success" else int(e["BEFORE"]) + 1
+          if failed > 3:
+              sys.exit("Four parts in a row broke off. Nothing more is started.")
+          if failed:
+              time.sleep(60 * failed)
+          body = dict(ref=e["GITHUB_REF_NAME"], inputs=dict(test=e["TEST"], hours=e["HOURS"], where=e["WHERE"], failed=str(failed)))
+          r = urllib.request.Request(f"{e['GITHUB_API_URL']}/repos/{e['GITHUB_REPOSITORY']}/actions/workflows/week.yml/dispatches", json.dumps(body).encode(),
+                                     {"Authorization": f"Bearer {e['TOKEN']}", "Accept": "application/vnd.github+json"})
+          print("Next part:", urllib.request.urlopen(r, timeout=30).status)
+          PY

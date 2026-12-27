@@ -6,6 +6,7 @@ import subprocess
 import threading
 import time
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -16,13 +17,13 @@ from btcopt import cli, feeds, ideas, report
 from btcopt.desk import GONE, Desk
 from btcopt.engine import Engine
 from btcopt.forecast import VolForecast, fit_start
-from btcopt.market import ASSETS, BTC, GOLD, SILVER, Board, Candle, Depth, Flow, Frame, Mark, Quote, Trade, Zone
+from btcopt.market import ASSETS, BTC, GOLD, SILVER, Board, Candle, Depth, Flow, Frame, Mark, Quote, Trade, Zone, metals_open
 from btcopt.odds import KEYS, LiveOdds
 from btcopt.options import LOT, YEAR, Contract, best_contract, endings, fee, implied, parity, parse_symbol, price, push_from, worth
 from btcopt.settings import Settings
 from btcopt.pace import Pace, pace
 from btcopt.setups import Moment, Signal, Watcher, block, day_trend, locks, momentum, order_flow, sweep, wall
-from btcopt.steps import Setup, Steps, View, confirmed, trend
+from btcopt.steps import Setup, Steps, View, _returned, because, confirmed, find, trend
 from btcopt.sim import Market, history, play, play_all
 from btcopt.together import Book, _twins, markdown_all
 from btcopt.walls import Eye, Seen, Stuck, Wall, stuck
@@ -554,7 +555,7 @@ def test_marks_update_the_index_and_unknown_settings_are_refused(tmp_path):
     (tmp_path / "s.toml").write_text("capitl = 5")
     with pytest.raises(ValueError):
         Settings.load(tmp_path / "s.toml")
-    assert Settings.load("config/settings.toml").capital == 20000
+    assert Settings.load("config/settings.toml").capital == 50000
 
 
 def test_one_test_is_handed_from_computer_to_computer(real, tmp_path, monkeypatch):
@@ -988,6 +989,37 @@ def test_the_contract_is_chosen_by_delta_premium_and_the_time_to_the_target():
 
 
 def test_steps_survive_a_hand_over():
-    s = Steps(Setup(1, 5.0, ["x"], 7.0, 3.0, True), {"swing": 4.0}, {3.0}, {"pullbacks": 2})
+    s = Steps(Setup(1, 5.0, ["x"], 7.0, 3.0, True), {"swing": 4.0}, {3.0: T0}, 6.0, {"pullbacks": 2})
     t = Steps.load(json.loads(json.dumps(s.dump())))
-    assert t.setup == s.setup and t.last == s.last and t.used == s.used and t.count == s.count
+    assert t == s
+
+
+def test_a_chart_pattern_never_starts_a_trade_but_may_support_one():
+    """Reel "two quants": who is on the other side, and why must they trade?"""
+    s, m = Steps(), climbing()
+    calm = view([*[89_000.0 + 40 * n for n in range(25)], 90_010.0], 900, 150.0, 1, last=(90_010, 90_030, 89_990, 90_000))      # at its average, no sweep
+    only = climbing(tf={**m.tf, "15m": replace(calm, fast=89_990.0, slow=89_800.0)})
+    assert find(only, only.tf["15m"], 1, "15m")[1] == ["15m pullback to its average"]
+    assert s.look(only) == s.look(replace(only, now=T0 + 1)) == [] and s.setup is None and s.count == {"chart pattern only": 1} and "no 15m setup" in s.now
+    both = find(replace(m, tf={**m.tf, "15m": replace(m.tf["15m"], fast=89_990.0, slow=89_800.0)}), replace(m.tf["15m"], fast=89_990.0, slow=89_800.0), 1, "15m")[1]
+    assert both == ["15m sweep of the last low", "15m pullback to its average"] and because("; ".join(both)) == ["sweep of the last"]
+
+
+def test_the_old_ceiling_is_the_new_floor():
+    """Reel "liquidity walls": a turning point of the 1-hour chart breaks, price leaves it, comes back and holds."""
+    m, x = climbing(), 89_905.0
+    hour = view([89_500.0, 89_700.0, x - 5, 89_700.0, 89_600.0, 89_650.0, 90_100.0], 3600, way=1)                               # its high at 89,905 is a turning point
+    def go(closes, low=89_915.0):
+        q = view(closes, 900, 150.0, 1, last=(89_960, 89_985, low, 89_980))
+        q.c[:] = [replace(c, start=c.start + 4 * 3600) for c in q.c]                                                              # after that high was made
+        return _returned(replace(m, price=89_980.0, tf={**m.tf, "1h": hour, "4h": view([89_000.0] * 9, 14400)}), q, 1)
+    assert go([89_600.0, 89_800.0, 89_950.0, 90_120.0, 90_060.0, 89_960.0]) == (x - 45, "return to the broken 1h high")
+    assert go([89_600.0, 89_800.0, 89_950.0, 90_000.0, 89_980.0, 89_960.0]) is None                                              # never really left it
+    assert go([89_600.0, 89_800.0, 89_950.0, 90_120.0, 90_060.0, 89_960.0], 89_850.0) is None                                    # fell back through it
+    assert go([89_600.0, 89_800.0, 89_850.0, 89_870.0, 89_880.0, 89_890.0]) is None                                              # not broken yet
+
+
+def test_gold_and_silver_wait_for_new_york():
+    at = lambda *a: metals_open(datetime(*a, tzinfo=timezone(timedelta(hours=5.5))).timestamp())  # noqa: E731
+    assert not at(2026, 12, 27, 13) and not at(2026, 12, 28, 4, 29) and at(2026, 12, 28, 4, 31) and at(2026, 12, 29, 12)
+    assert not at(2026, 12, 29, 4) and not at(2027, 1, 1, 12) and not at(2027, 1, 2, 12) and at(2027, 1, 4, 5)
