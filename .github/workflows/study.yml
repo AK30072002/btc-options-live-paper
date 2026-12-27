@@ -12,8 +12,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - run: python3 collect.py
+      - run: pip install -q websockets --break-system-packages; python3 collect.py
       - run: |
           git config user.name "AJAIKRISHNA V A"
           git config user.email "ajaikrishna15718@gmail.com"
-          git add data.json.gz && git commit -qm "Public candles of 25 to 27 December" && git push -q
+          git status --short
