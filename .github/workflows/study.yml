@@ -12,8 +12,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - run: pip install -q websockets --break-system-packages; python3 collect.py
+      - run: python3 collect.py
       - run: |
           git config user.name "AJAIKRISHNA V A"
           git config user.email "ajaikrishna15718@gmail.com"
-          git status --short
+          git add hours.json.gz && git commit -qm "Hours of a year" && git push -q

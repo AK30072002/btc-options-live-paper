@@ -1,25 +1,20 @@
-"""Which official public Binance addresses answer from here? Status only. A refusal is taken as it is."""
-import json, urllib.request, urllib.error
-for name, url in (("spot data site, REST", "https://data-api.binance.vision/api/v3/time"), ("futures REST", "https://fapi.binance.com/fapi/v1/time"),
-                  ("coin futures REST", "https://dapi.binance.com/dapi/v1/time"),
-                  ("daily files, futures 1m candles of 26 Dec", "https://data.binance.vision/data/futures/um/daily/klines/BTCUSDT/1m/BTCUSDT-1m-2026-12-26.zip"),
-                  ("daily files, futures trades of 26 Dec", "https://data.binance.vision/data/futures/um/daily/aggTrades/BTCUSDT/BTCUSDT-aggTrades-2026-12-26.zip"),
-                  ("where this computer stands", "https://www.cloudflare.com/cdn-cgi/trace")):
-    try:
-        r = urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "study"}), timeout=20)
-        b = r.read(3000)
-        print(f"{name:45} {r.status} {r.headers.get('Content-Length') or len(b)} bytes", [x for x in b.decode('latin1').split() if x.startswith('loc=')])
-    except urllib.error.HTTPError as x:
-        print(f"{name:45} {x.code} {x.read(260).decode('utf8', 'replace')!r}")
-    except Exception as x:
-        print(f"{name:45} {type(x).__name__} {x}")
-try:
-    from websockets.sync.client import connect
-    for name, url in (("spot stream", "wss://data-stream.binance.vision/ws/btcusdt@aggTrade"), ("futures stream", "wss://fstream.binance.com/ws/btcusdt@aggTrade")):
-        try:
-            with connect(url, open_timeout=15) as ws:
-                print(f"{name:45} connected, first trade: {ws.recv(timeout=15)[:90]}")
-        except Exception as x:
-            print(f"{name:45} {type(x).__name__} {str(x)[:160]}")
-except ImportError as x:
-    print(x)
+"""Hourly candles of a year (Bitcoin, gold) and 1-minute candles of 27 December with buyers and sellers, from Binance's public data site."""
+import gzip, json, time, urllib.request
+H = "https://data-api.binance.vision/api/v3/klines"
+
+
+def rows(sym, step, a, z):
+    size = {"1h": 3600, "1m": 60}[step]
+    while a < z:
+        d = json.loads(urllib.request.urlopen(urllib.request.Request(f"{H}?symbol={sym}&interval={step}&limit=1000&startTime={a * 1000}&endTime={z * 1000 - 1}", headers={"User-Agent": "study"}), timeout=20).read())
+        if not d:
+            return
+        for r in d:
+            yield [r[0] // 1000, *(float(r[k]) for k in (1, 2, 3, 4, 7, 10))]
+        a = d[-1][0] // 1000 + size
+
+
+Z = int(time.time()) // 3600 * 3600
+out = {"btc_h": list(rows("BTCUSDT", "1h", Z - 365 * 86400, Z)), "gold_h": list(rows("PAXGUSDT", "1h", Z - 365 * 86400, Z)), "btc_m": list(rows("BTCUSDT", "1m", 1798329600, Z))}
+print({k: len(v) for k, v in out.items()})
+gzip.open("hours.json.gz", "wt").write(json.dumps(out))
