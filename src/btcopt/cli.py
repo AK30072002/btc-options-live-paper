@@ -523,6 +523,7 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--push", action="store_true", help="send the report to GitHub when the test ends")
     r.add_argument("--tag", default="", help="carry on the test with this name from GitHub, or begin it")
     r.add_argument("--close", action="store_true", help="only write down the test of that name if its time is over; never begin one")
+    r.add_argument("--early", action="store_true", help="with --close: also if its time is not over, because it was stopped on purpose")
     r.add_argument("--part", type=float, help="hand over after this many hours")
     r.add_argument("--send", type=float, help="send the report to GitHub every so many minutes")
     d = sub.add_parser("demo", help="a made-up market, to see how it looks")
@@ -548,8 +549,9 @@ def main(argv: list[str] | None = None) -> int:
             if old["over"]:
                 print("This test has already ended.")
                 return 0
-            if time.time() >= old["began"] + old["hours"] * 3600:
+            if time.time() >= old["began"] + old["hours"] * 3600 or (a.close and a.early):
                 run.restore(old)
+                run.hours = min(run.hours, (max(e.last for e in run.engines.values()) - run.began) / 3600)
                 s = run.end_late()
                 print("\n".join(s["verdict"]))
                 return 0 if publish(folder) else 1

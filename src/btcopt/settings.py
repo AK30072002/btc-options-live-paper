@@ -12,7 +12,7 @@ class Settings:
     risk_per_trade: float = 500.0      # rupees lost if the stop is hit
     risk_together: float = 1_000.0     # rupees at risk in all open trades, counting markets that move together as one
     leverage: float = 10.0             # gold and silver futures: value held for each rupee of the account, at most
-    account: str = "locks,wall,momentum"      # the setups whose trades count in the paper account, or "all"; the others are followed
+    account: str = "swing,scalp,pullback"     # the setups whose trades count in the paper account, or "all"; the others are followed
     day_loss: float = 4_000.0          # rupees; no new trades after this
     inr_per_usd: float = 85.0          # Delta Exchange India converts at a fixed rate
     fee_rate: float = 0.0003           # of the Bitcoin value of the contract, each way
@@ -24,7 +24,7 @@ class Settings:
     early_exit: bool = True            # leave an order-flow trade when the orders turn round
     max_spread: float = 0.10           # bid-ask gap as a share of the option price
     min_hours_left: float = 3.0        # never buy an option that expires sooner
-    expiries: int = 3                  # how many of the nearest expiries to choose from
+    expiries: int = 4                  # how many of the nearest expiries to choose from
     bench_after: int = 30              # a setup that lost over this many results is only watched
     history_days: int = 45             # 1-minute candles used to set the starting odds and the volatility forecast
     data_dir: str = "data"

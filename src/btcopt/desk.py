@@ -90,6 +90,7 @@ class Desk:
         self.together: list[Desk] = [self]                 # the desks that share one account
         self.room: Callable[[int, float], float] | None = None      # side and rupees wanted: how many may be risked
         self.cost_points = 0.0                             # what the latest contract would cost, there and back, in price
+        self.move: Callable[[float, float], float | None] | None = None      # usual movement between two times, as a share of the price
         self.avoid: dict[str, float] = {}                  # options whose price breaks ranks with the others
         self.positions: list[Position] = []
         self.skipped: dict[str, int] = {}
@@ -137,11 +138,11 @@ class Desk:
             self.skip(mode, "this setup already has an open trade")
             return None
         got = self._choose(s, now, price, index, sd_share, chain)
-        if got is None or got == DEAR:
+        if got is None or isinstance(got, str):
             self.skip(mode, got or "no option with a good enough quote")
             if got and mode == "live" and not busy("skipped"):
                 old = self._choose(s, now, price, index, sd_share, chain, old=True)
-                if old:
+                if old and not isinstance(old, str):
                     self._add(s, "skipped", now, price, old)
             return None
         if mode == "live" and self.room and self._in_account(s.setup):
@@ -158,7 +159,7 @@ class Desk:
         """Follows what the rules did before they learned to wait."""
         if not any(p.open and p.mode == "before" and p.setup == s.setup for p in self.positions):
             got = self._choose(s, now, price, index, sd_share, chain)
-            if got and got != DEAR:
+            if got and not isinstance(got, str):
                 self._add(s, "before", now, price, got)
 
     def guard(self, p: Position, now: float, price: float) -> None:
@@ -172,7 +173,7 @@ class Desk:
         return self.cfg.account == "all" or setup in self.cfg.account.split(",")
 
     def _add(self, s: Signal, mode: str, now: float, price: float, got: tuple[Value, int, float, float, float]) -> Position:
-        v, lots, stop, target, wide = got
+        v, lots, stop, target, wide, *plan = got
         inr = self.cfg.inr_per_usd
         counts = mode == "live" and self._in_account(s.setup)
         note = "stop and target widened to keep costs in proportion" if wide > 1 else ""
@@ -182,8 +183,11 @@ class Desk:
             counts, note = False, "followed only: the day's loss limit was reached"
         elif counts and self.benched(s.setup):
             counts, note = False, "followed only: this setup lost over its latest results"
+        hold = s.hold * (2 if wide > 1.5 else 1)
+        if plan:                                      # the time limit and the chance that came with the contract
+            hold, note = plan[0], "; ".join(x for x in (note, plan[1]) if x)
         self._id += 1
-        p = Position(self._id, mode, s.setup, s.side, s.why, now, price, price - s.side * stop, price + s.side * target, now + s.hold * (2 if wide > 1.5 else 1), v.contract.symbol,
+        p = Position(self._id, mode, s.setup, s.side, s.why, now, price, price - s.side * stop, price + s.side * target, now + hold, v.contract.symbol,
                      lots, counts, round(v.average * lots * inr, 2), v.win, round(v.loss * lots * inr, 2), v.iv, note, lot=v.contract.lot, flip=v.contract.flip,
                      locks=s.locks)
         self.positions.append(p)
@@ -191,10 +195,12 @@ class Desk:
 
     def _choose(self, s: Signal, now: float, price: float, index: float, sd_share: float, chain: list[Contract], old: bool = False) -> tuple[Value, int, float, float, float] | str | None:
         stop, target = s.side * (price - s.stop), s.side * (s.target - price)
-        limits = dict(risk=self.cfg.risk_per_trade / self.cfg.inr_per_usd, capital=self.cash / self.cfg.inr_per_usd, fees=self.fees, max_spread=self.cfg.max_spread,
+        limits = dict(risk=self.cfg.risk_per_trade * s.share / self.cfg.inr_per_usd, capital=self.cash / self.cfg.inr_per_usd, fees=self.fees, max_spread=self.cfg.max_spread,
                       min_left=self.cfg.min_hours_left * 3600, leverage=self.cfg.leverage, avoid=self.avoid)
         if not old:            # against the setup's own target: moving the target away does not make it easier to reach
             limits |= dict(most_cost=self.cfg.max_cost * target, wait=self.cfg.wait > 0)
+        if s.goals and self.move:
+            return self._plan(s, now, index, stop, chain, limits, old)
         wide, best = 1.0, None
         for _ in range(3):
             hold = s.hold * (2 if wide > 1.5 else 1)
@@ -211,6 +217,34 @@ class Desk:
                 break
             wide = min(need, 6.0)
         return best[0], best[1], stop * wide, target * wide, wide
+
+    def _plan(self, s: Signal, now: float, index: float, stop: float, chain: list[Contract], limits: dict, old: bool) -> tuple | str | None:
+        """Which option, and which of the possible targets? Every expiry is asked whether price is likely to get there before the option ends, what the
+        option costs and how much of the move it takes along (delta). The target that comes out of this stays fixed. Bitcoin options are closed an hour before they end."""
+        best, dear, far = None, False, False
+        for end in sorted({c.expiry for c in chain}):
+            hold = min(s.hold, end - 3600 - now)
+            if hold < min(s.hold, 2 * 3600):
+                continue
+            sd, some = self.move(now, now + hold), [c for c in chain if c.expiry == end]
+            for goal in s.goals:
+                e = endings(now, now + hold, stop, goal, (sd or 0.0) * index, s.push, 6 * 3600.0)
+                chance = e.share(1)
+                if not sd or chance < 0.2:
+                    far = True
+                    continue
+                if not old:
+                    limits["most_cost"] = self.cfg.max_cost * goal
+                got = best_contract(some, index, s.side, e, now, **limits)
+                if got is None or got == DEAR:
+                    dear |= got == DEAR
+                    continue
+                v, lots = got
+                self.cost_points = v.cost / v.contract.lot / abs(v.delta)
+                if best is None or v.average / v.loss > best[0]:
+                    say = f"{chance:.0%} chance of the target within {hold / 3600:.0f} h" + ("" if v.contract.linear else f", before the option ends; delta {v.delta:+.2f}, premium ${v.contract.mid:,.1f}")
+                    best = (v.average / v.loss, (v, lots, stop, goal, 1.0, hold, say))
+        return best[1] if best else DEAR if dear else "the target is too far to be reached before the option ends" if far else None
 
     # -- every price ------------------------------------------------------------------------------------
     def on_price(self, now: float, price: float) -> None:

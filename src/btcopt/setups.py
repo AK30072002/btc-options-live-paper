@@ -13,7 +13,7 @@ from .options import push_from
 from .pace import Pace
 from .walls import Seen, Stuck
 
-SETUPS = {"locks": "Four locks", "wall": "Wall test", "momentum": "Momentum", "day_trend": "Day trend", "order_flow": "Order flow", "block": "Large orders", "sweep": "Failed breakout"}
+SETUPS = {"swing": "15m setup, 5m entry", "scalp": "5m setup, 1m entry", "pullback": "Small trade in a pullback", "locks": "Four locks", "wall": "Wall test", "momentum": "Momentum", "day_trend": "Day trend", "order_flow": "Order flow", "block": "Large orders", "sweep": "Failed breakout"}
 
 
 @dataclass(slots=True)
@@ -46,6 +46,7 @@ class Moment:
     cost: float = 0.0                                     # there and back, in price
     reach: float = float("inf")                           # how far price usually moves in three hours, from the forecast
     stuck: Stuck | None = None                            # heavy orders that did not move price
+    tf: dict = field(default_factory=dict)                # the candles of every timeframe, as steps.View
     pace: Pace | None = None                              # does price go somewhere? None: the rules as they were before 27 December, which never asked
 
 
@@ -60,6 +61,8 @@ class Signal:
     why: str
     key: float = 0.0                 # marks one zone, so that it is used once
     locks: int = 0
+    share: float = 1.0               # of the usual risk
+    goals: tuple[float, ...] = ()    # distances to possible targets, nearest first; the desk takes the best one that the option can still reach
 
 
 def _risk(m: Moment, side: int, level: float, most: float) -> float | None:

@@ -10,6 +10,10 @@ on:
       close:
         description: Only write down the test with this number, if its time is over
         default: ""
+      early:
+        description: With the number above, also if that test was stopped before its time
+        type: boolean
+        default: false
       only_check:
         description: Only look at what the exchanges send
         type: boolean
@@ -49,9 +53,10 @@ jobs:
       - run: |
           git config user.name "AJAIKRISHNA V A"
           git config user.email "ajaikrishna15718@gmail.com"
-          .venv/bin/btc run --close --tag "$CLOSE" --port 0
+          .venv/bin/btc run --close ${EARLY:+--early} --tag "$CLOSE" --port 0
         env:
           CLOSE: ${{ inputs.close }}
+          EARLY: ${{ inputs.early && 'yes' || '' }}
 
   test:
     name: Part ${{ matrix.part }}
