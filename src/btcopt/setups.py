@@ -10,9 +10,10 @@ from dataclasses import dataclass, field
 from .market import Candle, Zone
 from .odds import NAMES
 from .options import push_from
+from .pace import Pace
 from .walls import Seen, Stuck
 
-SETUPS = {"locks": "Four locks", "wall": "Wall test", "day_trend": "Day trend", "order_flow": "Order flow", "block": "Large orders", "sweep": "Failed breakout"}
+SETUPS = {"locks": "Four locks", "wall": "Wall test", "momentum": "Momentum", "day_trend": "Day trend", "order_flow": "Order flow", "block": "Large orders", "sweep": "Failed breakout"}
 
 
 @dataclass(slots=True)
@@ -45,6 +46,7 @@ class Moment:
     cost: float = 0.0                                     # there and back, in price
     reach: float = float("inf")                           # how far price usually moves in three hours, from the forecast
     stuck: Stuck | None = None                            # heavy orders that did not move price
+    pace: Pace | None = None                              # does price go somewhere? None: the rules as they were before 27 December, which never asked
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,6 +72,8 @@ def aim(m: Moment, risk: float, ahead: list[float], side: int, usual: float) -> 
     """Distance to the nearest price that matters and that is worth the trip: at least 1.5 times the risk and five times the costs, and no further
     than price often gets in three hours. (On 26 December both trades aimed at more than twice that, and neither came near.)"""
     least, most = max(1.5 * risk, 5 * m.cost), min(4 * risk, 1.2 * m.reach)
+    if m.pace and not m.pace.runs(side):               # inside a range the other end of it is the furthest that can be expected
+        most = min(most, m.pace.room(m.price, side))
     if least > most:
         return None
     return min((d for p in ahead if least <= (d := side * (p - m.price)) <= most), default=max(least, min(most, usual * risk)))
@@ -112,12 +116,33 @@ def block(m: Moment) -> Signal | None:
     return None
 
 
-def sweep(m: Moment) -> Signal | None:
+def momentum(m: Moment) -> Signal | None:
+    """With a market that goes somewhere, and with orders on all exchanges behind it. Either the last hour went one way more than chance usually does, or
+    price has left its range and stays outside. Not when it has already run far from the range: then the stop would be too far away.
+    On 12 years of NIFTY minutes the first kind kept going and early exits spoiled it, so it is left alone until the stop, the target or a large gain."""
+    q, a, b = m.pace, m.atr, m.bar
+    if not q or not q.side:
+        return None
+    side, far = q.side, (abs(q.out) + 0.3) * a if q.state == "fast" else 1.2 * a
+    if q.state == "fast" and (q.since < 2 or far > 2 * a) or q.state == "moving" and (q.net15 * side < 0.3 or q.net5 * side <= 0 or abs(q.out) > 1.7):
+        return None
+    strong = side * (m.price - (b.high + b.low) / 2) >= 0.1 * (b.high - b.low)
+    if not strong or (m.push5 or 0) * side < 0.2 or (m.push1 or 0) * side < 0.1 or -side in (m.evidence.get("breadth"), m.evidence.get("futures")):
+        return None
+    risk = max(a, far, 3 * m.cost)
+    target = aim(m, risk, [], side, 4.0)
+    if target is None:
+        return None
+    why = f"left the range {q.low:,.0f} to {q.high:,.0f} {q.since} minutes ago and stays outside" if q.state == "fast" else f"{q.straight:.0%} of the last hour's ground was progress {'up' if side > 0 else 'down'}"
+    return Signal("momentum", side, m.price - side * risk, m.price + side * target, 3 * 3600, push_from(m.p_up if side > 0 else 1 - m.p_up, a), f"{why}, orders {m.push5:+.2f}")
+
+
+def sweep(m: Moment, least: float = 0.1) -> Signal | None:
     """Price ran past the last hour's high or low, came back inside, and orders turned with it."""
     b = m.bar
     for side, level, tip in ((1, m.swing_low, b.low), (-1, m.swing_high, b.high)):
         past, back = side * (level - tip), side * (m.price - level)
-        if past < 0.1 * m.atr or back < 0.1 * m.atr or (m.push1 or 0) * side < 0.1:
+        if past < least * m.atr or back < 0.1 * m.atr or (m.push1 or 0) * side < 0.1:
             continue
         risk = _risk(m, side, tip, 3.0) or 0.8 * m.atr
         return Signal("sweep", side, m.price - side * risk, m.price + side * 2 * risk, 2 * 3600, 0.0,
@@ -125,23 +150,23 @@ def sweep(m: Moment) -> Signal | None:
     return None
 
 
-def _places(m: Moment) -> list[tuple[int, str, float, float | None, float]]:
-    """Where a trade may begin: side, what it is, the level the stop goes behind, a target if the place gives one, and a name for the place."""
+def _places(m: Moment) -> list[tuple[int, str, float, float | None, float, bool]]:
+    """Where a trade may begin: side, what it is, the level the stop goes behind, a target if the place gives one, a name for the place, and
+    whether the trade goes with a move (True) or back into a range (False)."""
     out, a = [], m.atr
     if m.levels:
         val, poc, vah = m.levels
         lo, hi = m.lately
         if lo < val - 0.1 * a and val + 0.05 * a <= m.price <= val + 1.5 * a:
-            out.append((1, f"back above yesterday's value area low {val:,.2f}", max(lo, m.price - 4 * a), None, round(val, 2)))
+            out.append((1, f"back above yesterday's value area low {val:,.2f}", max(lo, m.price - 4 * a), None, round(val, 2), False))
         if hi > vah + 0.1 * a and vah - 1.5 * a <= m.price <= vah - 0.05 * a:
-            out.append((-1, f"back below yesterday's value area high {vah:,.2f}", min(hi, m.price + 4 * a), None, round(vah, 2)))
+            out.append((-1, f"back below yesterday's value area high {vah:,.2f}", min(hi, m.price + 4 * a), None, round(vah, 2), False))
     if m.pocket:
         side, edge, swing = m.pocket
-        out.append((side, "in the 0.618 pocket, where a fair value gap lies", edge, swing, round(swing, 2)))
-    for rule, what in ((sweep, "failed breakout"), (block, "large orders")):
-        s = rule(m)
+        out.append((side, "in the 0.618 pocket, where a fair value gap lies", edge, swing, round(swing, 2), True))
+    for s, what, along in ((sweep(m, 0.3 if m.pace else 0.1), "failed breakout", False), (block(m), "large orders", True)):       # a short wick is only a clue
         if s:
-            out.append((s.side, f"{what}: {s.why}", s.stop, None, s.key or round(m.price / max(a, 1e-9))))
+            out.append((s.side, f"{what}: {s.why}", s.stop, None, s.key or round(m.price / max(a, 1e-9)), along))
     return out
 
 
@@ -150,12 +175,15 @@ def locks(m: Moment) -> Signal | None:
     on its side. Readings that move together share one lock, so the same news is never counted twice."""
     a, e = m.atr, m.evidence
     best = None
-    for side, what, edge, swing, name in _places(m):
+    q = m.pace
+    for side, what, edge, swing, name, along in _places(m):
+        if q and (not q.runs(side) if along else q.runs(-side) or not q.edge(m.price, side)):
+            continue                                       # wait: nothing to go with, or not at the edge of the range
         orders = (m.push1 or 0) * side >= 0.15 and (m.p_up - 0.5) * side >= 0 and e.get("breadth", 0) != -side and e.get("futures", 0) != -side
         if not orders:
             continue
         trapped = bool(m.absorbed) and m.absorbed[0] * side <= -1.5 and (m.absorbed[1] * side >= 1.0 or (m.interest or 0) >= 1.0)
-        timing = m.tired == side or e.get("frames", 0) == side
+        timing = m.tired == side or (e.get("frames", 0) == side and (q is None or q.runs(side)))
         n = 2 + trapped + timing
         if n < 3 or (best and best.locks >= n):
             continue
@@ -181,6 +209,8 @@ def wall(m: Moment) -> Signal | None:
             found.append((w.side, s.low, s.high, 10 + w.times, f"wall of ${s.dollars / 1e6:,.1f} m {'under' if w.side > 0 else 'over'} the price at {{}}, {w.times:.0f} times the usual size, held against {w.hit / w.peak:.0%} of its size", w.key))
     for side, low, high, _, why, key in sorted(found, key=lambda x: -x[3]):
         near, far = (high, low) if side > 0 else (low, high)
+        if m.pace and (m.pace.runs(-side) or not (m.pace.runs(side) or m.pace.edge(m.price, side))):
+            continue                                       # never against a run, and in a range only from its edge
         at = min(((max(low - p, p - high, 0.0), name) for p, name in m.marks), default=None)
         if not 0.03 * a <= side * (m.price - near) <= 0.6 * a or at is None or at[0] > 0.35 * a:
             continue
@@ -191,20 +221,21 @@ def wall(m: Moment) -> Signal | None:
     return None
 
 
-RULES = {"locks": locks, "wall": wall, "day_trend": day_trend, "order_flow": order_flow, "block": block, "sweep": sweep}
-REST = {"locks": 600.0, "wall": 300.0, "day_trend": 4 * 3600.0, "order_flow": 600.0, "block": 300.0, "sweep": 300.0}      # seconds before the same setup may fire again
+RULES = {"locks": locks, "wall": wall, "momentum": momentum, "day_trend": day_trend, "order_flow": order_flow, "block": block, "sweep": sweep}
+REST = {"locks": 600.0, "wall": 300.0, "momentum": 1800.0, "day_trend": 4 * 3600.0, "order_flow": 600.0, "block": 300.0, "sweep": 300.0}      # seconds before the same setup may fire again
 
 
 class Watcher:
     """Asks the rules, and keeps one signal from being counted twice."""
 
-    def __init__(self) -> None:
+    def __init__(self, names: tuple[str, ...] = tuple(RULES)) -> None:
+        self.names = names
         self.last: dict[str, float] = {}
         self.used: set[tuple[str, float]] = set()
 
     def look(self, m: Moment) -> list[Signal]:
         out = []
-        for name, rule in RULES.items():
+        for name, rule in ((n, RULES[n]) for n in self.names):
             if m.now - self.last.get(name, -1e12) < REST[name]:
                 continue
             s = rule(m)

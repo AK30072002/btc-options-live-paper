@@ -70,7 +70,8 @@ def _changes(en: Engine) -> dict:
     early = [p for p in d.results("live") if p.id in held]
     return dict(orders=len(live), waited=len(waited), filled=len(filled), not_filled=sum(bool(p.exit_ts) and not p.entry_ts for p in waited),
                 seconds=float(np.mean([p.entry_ts - p.placed for p in filled])) if filled else None, saved=sum((p.ask0 - p.limit) * p.lots * LOT * inr for p in filled),
-                missed=_group(d.results("missed")), skipped=_group(d.results("skipped")), early=_group(early), held=_group([held[p.id] for p in early]))
+                missed=_group(d.results("missed")), skipped=_group(d.results("skipped")), early=_group(early), held=_group([held[p.id] for p in early]),
+                before=_group(d.results("before")), now=_group([p for p in d.done if p.counts and p.entry_ts]))
 
 
 def _said(c: dict) -> list[str]:
@@ -83,7 +84,7 @@ def _said(c: dict) -> list[str]:
     if c["skipped"]["trades"]:
         out.append(f"Skipped for their costs: {n(c['skipped']['trades'], 'trade')}, which would have made {rs(c['skipped']['net'])}.")
     if c["early"]["trades"]:
-        out.append(f"Closed early because the orders turned round or the wall was gone: {n(c['early']['trades'], 'trade')} for {rs(c['early']['net'])}. Held on, they would have made {rs(c['held']['net'])}.")
+        out.append(f"Closed early (orders turned round, wall gone, or profit protected): {n(c['early']['trades'], 'trade')} for {rs(c['early']['net'])}. Held on, they would have made {rs(c['held']['net'])}.")
     return out
 
 

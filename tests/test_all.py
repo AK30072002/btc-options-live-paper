@@ -20,7 +20,8 @@ from btcopt.market import ASSETS, BTC, GOLD, SILVER, Board, Candle, Depth, Flow,
 from btcopt.odds import KEYS, LiveOdds
 from btcopt.options import LOT, YEAR, Contract, best_contract, endings, fee, implied, parity, parse_symbol, price, push_from, worth
 from btcopt.settings import Settings
-from btcopt.setups import Moment, Signal, Watcher, block, day_trend, locks, order_flow, sweep, wall
+from btcopt.pace import Pace, pace
+from btcopt.setups import Moment, Signal, Watcher, block, day_trend, locks, momentum, order_flow, sweep, wall
 from btcopt.sim import Market, history, play, play_all
 from btcopt.together import Book, _twins, markdown_all
 from btcopt.walls import Eye, Seen, Stuck, Wall, stuck
@@ -851,3 +852,65 @@ def test_heavy_orders_that_do_not_move_price_are_stuck():
     t = wall(moment(**ok))
     assert t.side == 1 and t.target == 90_180 and "sold into yesterday's value area low" in t.why and t.stop == pytest.approx(89_920)
     assert wall(moment(**{**ok, "now15": -.5})) is None and wall(moment(**{**ok, "marks": [(89_900.0, "x")]})) is None and wall(moment(**{**ok, "price": 90_080.0})) is None
+
+
+# -- waiting, and momentum ----------------------------------------------------------------------------------------------
+def going(state="sideways", side=0, **k):
+    return Pace(**{**dict(state=state, side=side, low=89_600.0, high=90_400.0, straight=.05, quick=.2, net15=0.0, net5=0.0, out=0.0, since=0), **k})
+
+
+def test_pace_tells_a_run_from_a_range():
+    flat = [90_000.0 + 60 * (-1) ** k for k in range(61)]
+    assert pace(flat, 89_900, 90_100, 100.0).state == "sideways" and pace(flat[:40], 89_900, 90_100, 100.0) is None
+    q = pace(flat[:46] + [90_060.0 + 20 * k for k in range(1, 16)], 89_900, 90_100, 100.0)
+    assert (q.state, q.side, q.since) == ("fast", 1, 13) and q.out == pytest.approx(2.6) and q.runs(1) and not q.runs(-1)
+    q = pace([90_000.0 - 8 * k + 20 * (k % 2) for k in range(61)], 89_400, 90_400, 100.0)
+    assert (q.state, q.side) == ("moving", -1)
+    r = np.random.default_rng(5).normal(0, 15, (400, 60)).cumsum(1)
+    n = [pace([90_000.0, *(90_000 + x)], 90_000 + x[:50].min(), 90_000 + x[:50].max(), 50.0).state for x in r]
+    assert n.count("fast") + n.count("moving") < 100 and n.count("sideways") > 160                   # aimless prices are mostly seen as aimless
+
+
+def test_the_trades_of_27_december_wait_in_a_range():
+    """Bought at the top and sold at the bottom of a range, because large orders had traded there and the trend averages happened to agree."""
+    z = Zone(1, 89_850.0, 89_985.0, T0 - 600, 5.8)
+    m = moment(zones=[z], evidence=dict(exchanges=1, futures=1, vwap=1, breadth=1, frames=1), marks=[(90_250.0, "x")])
+    assert locks(m).side == 1 and "large orders" in locks(m).why                                       # what the old rules did
+    assert locks(replace(m, pace=going())) is None and locks(replace(m, pace=going("unclear"))) is None and locks(replace(m, pace=going("moving", -1))) is None
+    assert locks(replace(m, pace=going("moving", 1))).side == 1
+
+
+def test_in_a_range_only_from_the_edge_and_only_to_the_other_end():
+    w = dict(stuck=Stuck(1, 89_990.0, T0 - 30, -1.2, 60), marks=[(89_985.0, "a"), (90_600.0, "far")], now15=.2, cost=20.0)
+    assert wall(moment(**w)).target > 90_000
+    assert wall(moment(**w, pace=going(low=89_600.0))) is None                                         # in the middle of the range
+    s = wall(moment(**w, pace=going(low=89_950.0, high=90_350.0)))
+    assert 90_000 < s.target <= 90_310                                                                 # not beyond the range
+    assert wall(moment(**{**w, "cost": 80.0}, pace=going(low=89_950.0, high=90_350.0))) is None          # the range does not pay for the costs
+    assert wall(moment(**w, pace=going("fast", -1, low=89_950.0))) is None                             # never against a run
+
+
+def test_momentum_needs_a_run_that_holds_with_orders_behind_it():
+    run = going("fast", 1, low=89_300.0, high=89_900.0, quick=.7, net15=2.0, out=1.0, since=4)
+    s = momentum(moment(pace=run, cost=20.0))
+    assert s.side == 1 and s.stop == pytest.approx(89_870) and s.target == pytest.approx(90_520) and "left the range" in s.why
+    assert "last hour" in momentum(moment(pace=going("moving", 1, straight=.35, net15=.8, net5=.4), cost=20.0)).why
+    no = lambda **k: momentum(moment(**{**dict(pace=run, cost=20.0), **k})) is None  # noqa: E731
+    assert no(pace=None) and no(pace=going()) and no(pace=replace(run, since=1)) and no(pace=replace(run, out=1.9)) and no(push5=.05) and no(push1=-.2)
+    assert no(pace=going("moving", 1, net15=.8, net5=-.1)) and no(evidence=dict(breadth=-1)) and no(bar=Candle(int(T0), 89_950, 90_400, 89_900, 90_000))     # a long wick against it
+
+
+def test_profit_is_protected_and_staying_is_followed():
+    d, c = Desk(asking()), quoted(.45, T0)
+    s = Signal("momentum", 1, 89_800.0, 91_200.0, 7200, 0.0, "x")
+    p = d.decide(s, "live", T0, 90_000.0, 90_000.0, 0.004, c)
+    d.fill(T0 + 1, 90_000.0, {x.symbol: x for x in c})
+    risk = abs(p.spot - p.stop)
+    d.on_price(T0 + 60, 90_000 + 2.5 * risk)
+    d.guard(p, T0 + 70, 90_000 + .5 * risk)
+    assert not p.exit_due                                                                              # not far enough ahead to be protected
+    d.on_price(T0 + 80, 90_000 + 3.2 * risk)
+    d.guard(p, T0 + 90, 90_000 + 1.8 * risk)
+    assert not p.exit_due
+    d.guard(p, T0 + 95, 90_000 + 1.6 * risk)
+    assert p.exit_due and p.reason == "profit protected" and [x.mode for x in d.live if x.id != p.id] == ["held"]

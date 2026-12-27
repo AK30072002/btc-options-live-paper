@@ -6,7 +6,8 @@ sellers really trade at that price or lower. Otherwise there is no trade. Sellin
 The old way of doing things is followed beside it, without touching the account:
 missed    the order did not fill; bought at the asking price instead
 skipped   the costs were too large; bought all the same
-held      closed early because the orders turned round; kept to the stop, the target or the time limit
+held      closed early; kept to the stop, the target or the time limit
+before    four locks and the wall test as they were before 27 December, when they did not ask whether price goes anywhere
 """
 from __future__ import annotations
 
@@ -20,8 +21,9 @@ from .options import DEAR, LOT, Contract, Value, best_contract, endings, fee, wa
 from .settings import Settings
 from .setups import Signal
 
-BESIDE = ("missed", "skipped", "held")
+BESIDE = ("missed", "skipped", "held", "before")
 TURNED = "the orders turned round"
+KEPT = "profit protected"
 GONE = {"pulled": "the wall was pulled", "eaten": "the wall was eaten"}
 
 
@@ -152,6 +154,20 @@ class Desk:
             got = (v, lots, *rest)
         return self._add(s, mode, now, price, got)
 
+    def before(self, s: Signal, now: float, price: float, index: float, sd_share: float, chain: list[Contract]) -> None:
+        """Follows what the rules did before they learned to wait."""
+        if not any(p.open and p.mode == "before" and p.setup == s.setup for p in self.positions):
+            got = self._choose(s, now, price, index, sd_share, chain)
+            if got and got != DEAR:
+                self._add(s, "before", now, price, got)
+
+    def guard(self, p: Position, now: float, price: float) -> None:
+        """Keeps part of a large gain: once a trade was three stop distances ahead it may give back one and a half. Protecting it earlier, or leaving when
+        momentum fades, cut the winners short on 12 years of NIFTY minutes."""
+        risk = abs(p.spot - p.stop)
+        if p.best >= 3 * risk and p.side * (price - p.entry_spot) <= p.best - 1.5 * risk:
+            self.turned(p, now, KEPT)
+
     def _in_account(self, setup: str) -> bool:
         return self.cfg.account == "all" or setup in self.cfg.account.split(",")
 
@@ -235,7 +251,7 @@ class Desk:
                     continue
                 p.lots = max(1, min(p.lots, int(c.ask_size)))
                 p.placed, p.ask0, p.mid0, p.spot0 = now, c.ask, c.mid, price
-                p.limit = wait_price(c) if self.cfg.wait > 0 and p.mode not in BESIDE else c.ask
+                p.limit = wait_price(c) if self.cfg.wait > 0 and p.mode in ("live", "closed", "before") else c.ask
                 if p.limit >= c.ask:
                     p.entry_ts, p.entry_spot, p.buy, p.buy_mid = now, price, c.ask, c.mid
                     out.append(("open", p))

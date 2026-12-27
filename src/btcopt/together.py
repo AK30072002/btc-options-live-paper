@@ -12,6 +12,7 @@ from .engine import Engine
 from .market import ASSETS
 from .report import CSS, _group, _h, _plain, _price_chart, _said, _table, _tone, ist, pc, rs, summary
 from .settings import Settings
+from .pace import say
 from .setups import SETUPS
 from .walls import TIMES
 
@@ -81,6 +82,9 @@ def summary_all(b: Book, hours: float, began: float, ended: float) -> dict:
              links={f"{x}-{y}": v for (x, y), v in b.links().items()}, orders=sum(e.desk._in_account(p.setup) and p.mode == "live" and bool(p.placed) for e in b.engines.values() for p in e.desk.positions))
     s["walls"] = {k: {v: dict(e.count) for v, e in en.eyes.items()} for k, en in b.engines.items()}
     s["pairs"] = {k: en.pairs for k, en in b.engines.items() if en.asset.options}
+    s["pace"] = {k: dict(minutes=en.paced, now=say(en.moment.pace) if en.moment else None) for k, en in b.engines.items()}
+    old, new = ([p for en in b.engines.values() for p in q(en)] for q in (lambda en: en.desk.results("before"), lambda en: [p for p in en.desk.done if p.counts and p.entry_ts and p.setup != "momentum"]))
+    s["waiting"] = dict(before=_group(old), now=_group(new))
     s["counted"] = [x for x in SETUPS if next(iter(b.engines.values())).desk._in_account(x)]
     s["verdict"] = verdict(s, b.cfg)
     s["trades"] = [dict(market=k) | {x: getattr(p, x) for x in p.__slots__} for k, e in b.engines.items() for p in e.desk.done]
@@ -134,6 +138,9 @@ def page_all(b: Book, s: dict) -> str:
                _h(p.why), _tone(p.net)] for k, e in b.engines.items() for p in sorted(e.desk.results("live"), key=lambda p: p.entry_ts) if e.desk._in_account(p.setup)]
     book = [[f"{names[k]}, {'Delta' if v == 'delta' else 'Bybit'}", *(f"{c[x]:,}" for x in ("seen", "away", "met", "held", "pulled", "eaten"))] for k, w in s["walls"].items() for v, c in w.items()]
     pairs = "".join(f"<li>{_h(names[k])}: {q['rows']:,} pairs of a call and a put were compared. {q['odd']:,} broke ranks by more than their own bid-ask gaps, the furthest by ${q['worst']:,.1f}. An option that looks too dear this way is not bought.</li>" for k, q in s["pairs"].items() if q["rows"])
+    order, total = ("sideways", "unclear", "moving", "fast"), lambda q: sum(q["minutes"].get(x, 0) for x in ("sideways", "unclear", "moving", "fast")) or 1  # noqa: E731
+    paces = [[_h(names[k]), *(f"{q['minutes'].get(x, 0)} min ({pc(q['minutes'].get(x, 0) / total(q))})" for x in order)] for k, q in s["pace"].items()]
+    w0, w1 = s["waiting"]["before"], s["waiting"]["now"]
     charts = ""
     for k, e in b.engines.items():
         m, mv, d = s["markets"][k], s["markets"][k].get("movement") or {}, e.asset.digits
@@ -150,6 +157,10 @@ def page_all(b: Book, s: dict) -> str:
 <p class="big {'pos' if a['net'] > 0 else 'neg' if a['net'] < 0 else ''}">{rs(a['net'])}</p><ul>{''.join(f'<li>{_h(x)}</li>' for x in s['verdict'])}</ul>
 <h2>The setups that count</h2><section>{_table(head, new, set(range(1, 6)))}</section>
 <p class=dim>Four locks: a good place, orders on its side, and the other side trapped or time on its side. Wall test: heavy orders ran into a price that matters and price did not follow, because a large waiting order (seen or unseen) took them; the trade goes the other way.</p>
+<p class=dim>Momentum: the last hour went one way more than chance usually does, or price has left the range of the last 90 minutes and stays outside, with orders on all exchanges behind it.</p>
+<h2>Did it wait when price went nowhere?</h2><section>{_table(['', 'Sideways', 'No clear direction', 'Moving one way', 'Running'], paces, {1, 2, 3, 4})}
+{_table(['Four locks and wall test', *head[1:]], [row('With waiting (the account)', w1), row('Before, without waiting (followed)', w0)], set(range(1, 6)))}</section>
+<p class=dim>In a sideways market the system waits, unless the range is wide enough to pay for a trade from its edge back inside.</p>
 <h2>What happened to the walls</h2><section>{_table(['', 'Large orders that waited 15 s', 'Gone before price came', 'Price came to them', 'Held', 'Pulled', 'Eaten'], book, set(range(1, 7)))}</section>
 <p class=dim>A wall is at least {TIMES:g} times what usually waits beside it. One that held can still be pulled or eaten later.</p>
 {f'<h2>Do calls and puts agree?</h2><section><ul>{pairs}</ul></section>' if pairs else ''}
@@ -171,7 +182,7 @@ def markdown_all(s: dict, over: bool) -> str:
     names = s["names"]
     one = lambda n, g: f"| {n} | {g['trades']} | {g['won']} | {rs(g['gross'])} | {rs(g['costs'], False)} | {rs(g['net'])} |"  # noqa: E731
     lines = [f"# {', '.join(names.values())}: {'result of the live paper test' if over else 'live paper test, still running'}", "", f"{ist(s['began'])} to {ist(s['ended'])}, India time. Paper money only.", ""]
-    lines += [f"- {x}" for x in s["verdict"]] + ["", "| Setup | Trades | Won | Before costs | Costs | Result |", "|---|---:|---:|---:|---:|---:|"] + [one(f"{SETUPS[x]}, {names[k]}", m["setups"][x]["live"]) for x in s["counted"] for k, m in s["markets"].items()]
+    lines += [f"- {x}" for x in s["verdict"]] + ([] if over else [f"- Now: {', '.join(f'{names[k]} {q['now']}' for k, q in s['pace'].items() if q['now'])}."] if any(q["now"] for q in s["pace"].values()) else []) + ["", "| Setup | Trades | Won | Before costs | Costs | Result |", "|---|---:|---:|---:|---:|---:|"] + [one(f"{SETUPS[x]}, {names[k]}", m["setups"][x]["live"]) for x in s["counted"] for k, m in s["markets"].items()]
     done = sorted((t for t in s["trades"] if t["counts"] and t["entry_ts"]), key=lambda t: -t["entry_ts"])
     if done:
         lines += ["", "| In | Out | Market | Contract | Closed by | Result |", "|---|---|---|---|---|---:|"] + [f"| {ist(t['entry_ts'], '%H:%M')} | {ist(t['exit_ts'], '%H:%M')} | {names[t['market']]} | {t['symbol']} | {t['reason']} | {rs(t['net'])} |" for t in done]

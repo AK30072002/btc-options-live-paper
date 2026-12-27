@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import time
 from collections import deque
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from math import sqrt
 
 import numpy as np
@@ -14,6 +14,7 @@ from .feeds import Event
 from .forecast import History, Start, VolForecast, fit_start, frames_say, sign
 from .market import BTC, Asset, Board, Candle, Depth, Frame, Mark, OptionTrade, Quote, Trade, Zone
 from .odds import KEYS, LiveOdds
+from .pace import Pace, pace, say
 from .options import YEAR, Contract, both_sides, implied, parity, parse_symbol
 from .settings import Settings
 from .setups import SETUPS, Moment, Signal, Watcher
@@ -42,6 +43,9 @@ class Engine:
         self.now = 0.0
         self.gaps: list[tuple[float, float]] = []
         self.live_eye, self.closed_eye = Watcher(), Watcher()
+        self.old_eye = Watcher(("locks", "wall"))  # the same two setups as they were before they learned to wait
+        self.paced: dict[str, int] = {}            # minutes in each pace
+        self._said: tuple[float, str] = (0.0, "")
         self.zones: dict[str, list[Zone]] = {"live": [], "closed": []}
         self.minutes: list[tuple] = []            # one row a minute, for the report
         self.events: deque[dict] = deque(maxlen=200)
@@ -60,7 +64,7 @@ class Engine:
         self.today: list[tuple[float, float, float]] = []      # high, low and dollars of each finished minute since midnight UTC
         self._traded = 0.0
         self.levels: tuple[float, float, float] | None = None  # yesterday's value area
-        self.recent: deque[tuple[float, float, float]] = deque(maxlen=90)      # time, high and low of the last finished minutes
+        self.recent: deque[tuple[float, float, float]] = deque(maxlen=110)     # time, high and low of the last finished minutes
         self.oi: deque[tuple[float, float]] = deque(maxlen=2000)
         self.tracks: list[ideas.Track] = []
         self._open_tracks: list[ideas.Track] = []
@@ -269,6 +273,8 @@ class Engine:
                      absorbed=self._trapped[0], interest=self._trapped[1], walls=standing(list(self.eyes.values()), price), now15=self.board.push(now, 15), cost=self._cost(price),
                      marks=self.marks + [(max(c.high for c in before), "the last hour's high"), (min(c.low for c in before), "the last hour's low")]
                      + [(x, "a zone of large orders") for z in self.zones[side][-4:] if now - z.made > 600 for x in (z.low, z.high)], reach=self._reach, stuck=self._stuck)
+        box = [(h, l) for t, h, l in self.recent if now - 6000 < t <= now - 660]      # the 90 minutes before the last ten
+        extra["pace"] = pace([c.close for c in list(f1.done)[-60:]] + [price], min(x[1] for x in box), max(x[0] for x in box), atr) if len(box) > 60 else None
         return Moment(now, price, atr, trends, self.vwap, self._moved(price), bar, min(c.low for c in before), max(c.high for c in before), p1, p5, e, p, self.zones[side], **extra)
 
     # -- time -----------------------------------------------------------------------------------------------------
@@ -302,7 +308,16 @@ class Engine:
                 self._check.append((p.id, p.side))
                 if s.setup == "wall":
                     self._lean(p.id, s, m)
+        for s in self.old_eye.look(replace(m, pace=None)):
+            sd = self.vol.move(now, now + 7200, self.price)
+            if sd and self.index:
+                self.desk.before(s, now, self.price, self.index, sd, list(self.chain.values()))
         self._turned(now, "live", m)
+        self._guard(now, m)
+        word = say(m.pace)
+        if m.pace and word != self._said[1] and now - self._said[0] >= 300:
+            self._said = (now, word)
+            self.log(now, "pace", f"{self.asset.name}: {word}. Range {m.pace.low:,.{self.asset.digits}f} to {m.pace.high:,.{self.asset.digits}f}, {m.pace.straight:.0%} of the last hour's ground was real progress")
 
     def _burst(self, now: float, mode: str, seconds: float) -> None:
         z, zs = self.board.burst(now, seconds), self.zones[mode]
@@ -347,6 +362,11 @@ class Engine:
         for p in self.desk.live if self.cfg.early_exit else []:
             if p.mode == mode and p.setup == "order_flow" and p.entry_ts and not p.exit_due and m.evidence["exchanges"] == m.evidence["futures"] == -p.side:
                 self.desk.turned(p, now)
+
+    def _guard(self, now: float, m: Moment) -> None:
+        for p in self.desk.live if self.cfg.early_exit else []:
+            if p.mode == "live" and p.counts and p.entry_ts and not p.exit_due:
+                self.desk.guard(p, now, m.price)
 
     def _lean(self, i: int, s: Signal, m: Moment) -> None:
         w = next((x.wall for x in m.walls if x.wall.held and x.wall.key == s.key), None)
@@ -403,6 +423,8 @@ class Engine:
         a = self.frames["5m"].range(True)
         self.minutes.append((round(now), self.price, b.push(now, 60), b.push(now, 300), a, self.odds.p, self.vol.yearly(now, self.price), self.implied_vol(now), self.vwap, len(b.ready(now))))
         self._trapped = ideas.absorbed(self.minutes, a), ideas.interest(self.oi, now)
+        q = self.moment.pace if self.moment else None
+        self.paced[q.state if q else "starting"] = self.paced.get(q.state if q else "starting", 0) + 1
         self.marks, self._effect = self._marked(now), ideas.effect(self.minutes, a)
         sd = self.vol.move(now, now + 3 * 3600, self.price)
         self._reach = sd * self.price if sd else float("inf")
@@ -466,7 +488,7 @@ class Engine:
                     live=eye(self.live_eye), closed=eye(self.closed_eye), start=dict(w=self.start_odds.w, sd=self.start_odds.sd, checks=self.start_odds.checks, right=self.start_odds.right),
                     quality=self.vol.quality, venues={k: f.dump() for k, f in self.board.flows.items()},
                     flip=self.flip, levels=self.levels, tracks=[asdict(t) for t in self.tracks], n=self._n,
-                    walls={v: e.count for v, e in self.eyes.items()}, pairs=self.pairs)
+                    walls={v: e.count for v, e in self.eyes.items()}, pairs=self.pairs, old=eye(self.old_eye), paced=self.paced)
 
     def load(self, d: dict, resume: float | None = None) -> None:
         self.first, self.last, self.gaps = d["first"], d["last"], [tuple(g) for g in d["gaps"]]
@@ -474,8 +496,10 @@ class Engine:
         self.odds = LiveOdds.load(d["odds"])
         self.minutes = [tuple(m) for m in d["minutes"]]
         self.events.extend(d["events"])
-        for w, k in ((self.live_eye, "live"), (self.closed_eye, "closed")):
-            w.last, w.used = d[k]["last"], {tuple(u) for u in d[k]["used"]}
+        for w, k in ((self.live_eye, "live"), (self.closed_eye, "closed"), (self.old_eye, "old")):
+            if k in d:
+                w.last, w.used = d[k]["last"], {tuple(u) for u in d[k]["used"]}
+        self.paced = d.get("paced", {})
         self.start_odds = Start(**d["start"])
         self.flip, self._n = d.get("flip", 0.0), d.get("n", 0)
         self.levels = tuple(d["levels"]) if d.get("levels") else self.levels
@@ -494,7 +518,7 @@ class Engine:
         return dict(
             now=now, price=self.price, index=self.index, first=self.first, gaps=len(self.gaps),
             candles=[[c.start, c.open, c.high, c.low, c.close] for c in list(f.done)[-90:] + run], vwap=self.vwap, atr=f.range(True),
-            trends={k: x.trend(True) for k, x in self.frames.items()}, moved=m.moved if m else None,
+            trends={k: x.trend(True) for k, x in self.frames.items()}, moved=m.moved if m else None, pace=say(m.pace) if m else None, range=[m.pace.low, m.pace.high] if m and m.pace else None,
             odds=dict(p=self.odds.p, table=self.odds.table(), **self.odds.score()),
             venues=[dict(name=self.names[v], kind="future" if v in self.asset.futures else "spot", ready=v in b.ready(now), push1=_push(fl, now, 60), push5=_push(fl, now, 300), net5=fl.net(now, 300),
                          trades=fl.trades, quiet=now - fl.last if fl.last else None) for v, fl in b.flows.items()],

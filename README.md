@@ -39,9 +39,10 @@ It uses as many hours of the account's included GitHub time as the test lasts. I
 3. Works out the order push: dollars bought in a hurry minus dollars sold in a hurry, against the usual trade.
 4. Works out the live odds of the next move from eight pieces of evidence. The weights start from 45 days of history and change with every live result.
 5. Follows the complete order books of Delta and Bybit, and what happens to large waiting orders.
-6. Asks the two setups of the account, four locks and the wall test, and four older ones: day trend, order flow, large orders, and failed breakout.
-7. For a signal, checks that calls and puts agree on the price, prices the options and takes the one with the best average result for its risk. A trade whose costs are too large for its target is skipped.
-8. One second later, puts a paper order between bid and ask and waits up to 60 seconds. It counts as bought only if the asking price comes down to it or sellers really trade at that price. If not, there is no trade.
+6. Asks whether price goes anywhere. If not, it waits.
+7. Asks the three setups of the account, four locks, the wall test and momentum, and four older ones: day trend, order flow, large orders, and failed breakout.
+8. For a signal, checks that calls and puts agree on the price, prices the options and takes the one with the best average result for its risk. A trade whose costs are too large for its target is skipped.
+9. One second later, puts a paper order between bid and ask and waits up to 60 seconds. It counts as bought only if the asking price comes down to it or sellers really trade at that price. If not, there is no trade.
 
 The same rules also run on finished 5-minute candles, without touching the account, so that the report can compare the two.
 
@@ -60,6 +61,22 @@ The same rules also run on finished 5-minute candles, without touching the accou
 | Stop | at least three times the costs away |
 
 Change them in `config/settings.toml`.
+
+## First question: does price go anywhere?
+
+| Pace | How it is measured, on the live price | What happens |
+|---|---|---|
+| Moving | at least 30% of the ground covered in the last hour was real progress; chance gives 13% | trades with the move |
+| Running | price left the range of the last 90 minutes, stays outside and keeps going | trades with the move |
+| Sideways or unclear | inside the range, getting nowhere | waits. Only a trade from the edge of the range back inside is allowed, and only if the range pays for it |
+
+Why: in the live tests of 26 and 27 December Bitcoin was sideways most of the time. 31 trades were taken then, 8 won, and together they lost ₹4,312. The references had said so: large orders are traded in what already runs (video 17), heavy orders alone are not a signal (video 12), and a wick through a level is only a clue (video 18).
+
+The two older setups of the account also run in their earlier form, without waiting, on paper beside it. The report shows both.
+
+## Momentum
+
+With a move that is moving or running, when net orders of one and five minutes on all exchanges are behind it. The stop is at least one average 5-minute range away, the target four stops away or as far as three hours usually reach. It is not closed when momentum fades: on 12 years of NIFTY minutes that took most of the gain away. Once a trade is three stop distances ahead, it may give back one and a half.
 
 ## First setup of the account: four locks
 
@@ -104,7 +121,7 @@ Three things are followed on paper beside the account, and the report compares t
 
 ## What one session can and cannot show
 
-Twelve hours give a few dozen trades. That is enough to see whether everything works live, what the costs are, and whether live candles did better than finished ones that day. It is not enough to prove a win rate. On made-up prices with nothing to find, four rehearsals of 15 hours with the present rules lost between ₹330 and ₹4,572, mostly to costs.
+Twelve hours give a few dozen trades. That is enough to see whether everything works live, what the costs are, and whether live candles did better than finished ones that day. It is not enough to prove a win rate. On made-up prices with nothing to find, four rehearsals of 15 hours with the present rules lost between ₹86 and ₹4,029, mostly to costs. The two setups that now wait made 34 trades there instead of 122, and lost ₹3,034 instead of ₹11,195.
 
 This is a test system, not financial advice.
 
