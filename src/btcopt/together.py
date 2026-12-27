@@ -9,7 +9,7 @@ import numpy as np
 
 from . import ideas
 from .engine import Engine
-from .market import ASSETS
+from .market import ASSETS, with_binance_futures
 from .report import CSS, _group, _h, _plain, _price_chart, _said, _table, _tone, ist, pc, rs, summary
 from .settings import Settings
 from .pace import say
@@ -23,7 +23,7 @@ START_LINK = {frozenset(("GOLD", "SILVER")): 0.8}      # before there is enough 
 class Book:
     def __init__(self, cfg: Settings, markets: str | None = None):
         self.cfg = cfg
-        self.engines = {k.strip(): Engine(cfg, ASSETS[k.strip()]) for k in (markets or cfg.markets).split(",")}
+        self.engines = {k.strip(): Engine(cfg, with_binance_futures(ASSETS[k.strip()]) if cfg.binance_futures else ASSETS[k.strip()]) for k in (markets or cfg.markets).split(",")}
         desks = [e.desk for e in self.engines.values()]
         for k, e in self.engines.items():
             e.desk.together = desks

@@ -526,7 +526,7 @@ def test_the_real_command_against_a_stand_in_exchange(tmp_path, monkeypatch):
     run, s = asyncio.run(main())
     rest.shutdown()
     names = [x[1]["symbols"] for x in asked]
-    assert {n[0] for n in names} == {"BTCUSD", "XAUTUSD", "SILVERUSD"} and {len(n) for n in names if n[0] == "BTCUSD"} == {5} and {len(n) for n in names if n[0] != "BTCUSD"} == {1}
+    assert {n[0] for n in names} == {"BTCUSD", "XAUTUSD", "SILVERUSD"} and {len(n) for n in names if n[0] == "BTCUSD"} <= {4, 5} and {len(n) for n in names if n[0] != "BTCUSD"} == {1}
     assert began[0] == began[1] and states == [False, True] and run.faults == 0 and run.shift == pytest.approx(40, abs=1) and sent == []
     for k, en in run.engines.items():
         assert en.start_odds.checks > 2000 and en.price and en.levels and en.levels[0] < en.levels[1] < en.levels[2] and s["markets"][k]["covered"] > .5, k

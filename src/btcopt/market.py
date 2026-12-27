@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -35,6 +35,13 @@ GOLD = Asset("GOLD", "Gold", "XAUTUSD", 0.001, 0.01, (("delta", "Delta India, XA
 SILVER = Asset("SILVER", "Silver", "SILVERUSD", 0.1, 0.01, (("delta", "Delta India, silver"), ("slvon", "Delta India, SLVON"), ("bybit", "Bybit"), ("okx", "OKX"), ("deribit", "Deribit")),
                ("delta", "slvon", "bybit", "okx", "deribit"), rate=0.0001, rough_cost=0.0007, digits=2)
 ASSETS = {a.key: a for a in (BTC, GOLD, SILVER)}
+
+
+def with_binance_futures(a: Asset) -> Asset:
+    """The largest Bitcoin market. Binance does not serve its futures to every country (not to the USA, where GitHub's computers stand), so this must be switched on."""
+    return replace(a, venues=(*a.venues, ("binancef", "Binance Futures")), futures=(*a.futures, "binancef")) if a.key == "BTC" else a
+
+
 HOLIDAYS = {(1, 1), (12, 25)}                       # days on which New York does not trade metals
 
 

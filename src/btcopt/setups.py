@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from .crowd import Crowd
 from .market import Candle, Zone
 from .odds import NAMES
 from .options import push_from
@@ -47,6 +48,7 @@ class Moment:
     reach: float = float("inf")                           # how far price usually moves in three hours, from the forecast
     stuck: Stuck | None = None                            # heavy orders that did not move price
     tf: dict = field(default_factory=dict)                # the candles of every timeframe, as steps.View
+    crowds: list[Crowd] = field(default_factory=list)     # where buyers or sellers committed themselves, today and yesterday
     pace: Pace | None = None                              # does price go somewhere? None: the rules as they were before 27 December, which never asked
 
 

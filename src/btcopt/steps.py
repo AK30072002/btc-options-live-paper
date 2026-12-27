@@ -23,7 +23,7 @@ SHARE = {"swing": 1.0, "scalp": 0.5, "pullback": 0.4}
 REST = {"swing": 1800.0, "scalp": 900.0, "pullback": 1800.0}
 DAY = 86400.0                                    # a price that was traded may be traded again after this long
 # Who is on the other side, and why must they trade? Every other idea is a chart pattern or a level.
-REASONS = {"sweep of the last": "stop-losses were forced out", "did not move price": "those who pushed are stuck", "waiting order held": "somebody large took them all",
+REASONS = {"sweep of the last": "stop-losses were forced out", "sweep of a level": "stop-losses of many were forced out", "did not move price": "those who pushed are stuck", "waiting order held": "somebody large took them all",
            "left its range": "the wrong side has to get out", "return to the broken": "those who sold the break are stuck"}
 
 
@@ -89,6 +89,24 @@ def _sweep(c: list[Candle], side: int, price: float, atr: float) -> float | None
     return None
 
 
+def _hunt(v: View, side: int, price: float, atr: float) -> tuple[float, int] | None:
+    """Many see the same floor, so their stop-losses lie together below it (reel "liquidity sweep"). Price takes them out, comes back above the floor
+    and breaks the small high before the fall. Gives the tip and how often the floor was touched. For a ceiling everything is turned round."""
+    c = v.c[-60:]
+    low, high = ([side * (x.low if side > 0 else x.high) for x in c], [side * (x.high if side > 0 else x.low) for x in c])
+    n = len(c)
+    for s in range(n - 1, max(n - 4, 8), -1):                         # the candle that took the floor out
+        touch = [i for i in range(2, s - 2) if low[i] == min(low[i - 2:i + 3]) and low[i] < low[i - 1]]
+        for last in reversed(touch):
+            same = [i for i in touch if i <= last and abs(low[i] - low[last]) <= 0.35 * atr]
+            if len(same) < 2 or same[-1] - same[0] < 4:
+                continue
+            floor, tip = min(low[i] for i in same), min(low[s:])
+            if low[s] <= floor - 0.15 * atr and min(low[same[0]:s]) >= floor - 0.15 * atr and side * price > max(floor + 0.05 * atr, *high[last + 1:s]):
+                return side * tip, len(same)
+    return None
+
+
 def _returned(m: Moment, v: View, side: int) -> tuple[float, str] | None:
     """The old ceiling is the new floor (reel "liquidity walls"): price closed beyond a turning point of the 4- or 1-hour chart, left it, and is back at it now."""
     a, p, done = v.atr, m.price, v.c[:-1]
@@ -120,12 +138,21 @@ def find(m: Moment, v: View, side: int, name: str) -> tuple[float, list[str]] | 
     tip = _sweep(v.c, side, p, a)
     if tip is not None:
         seen.append((tip, f"{name} sweep of the last {'low' if side > 0 else 'high'}"))
+    got = _hunt(v, side, p, a)
+    if got:
+        seen.append((got[0], f"{name} sweep of a level touched {got[1]} times, the small {'high' if side > 0 else 'low'} broke"))
+    for c in m.crowds:
+        near, far = (c.high, c.low) if side > 0 else (c.low, c.high)
+        if c.side == side and side * (low(2) - far) >= -0.3 * a and side * (low(2) - near) <= 0.25 * a and side * (p - near) <= 0.8 * a and side * (p - far) > 0:
+            seen.append((far - side * 0.3 * a, f"back where {'buyers' if side > 0 else 'sellers'} committed"))
+            break
     back = _returned(m, v, side) if name == "15m" else None
     if back:
         seen.append(back)
     if v.trend == side and v.fast and v.slow and side * (low(2) - v.fast) <= 0.1 * a and side * (p - v.slow) > 0 and side * (p - v.fast) <= 0.6 * a:
         seen.append((v.slow - side * 0.2 * a, f"{name} pullback to its average"))
-    at = [(abs(low(2) - x), x, t) for x, t in m.marks if side * (p - x) > 0 and abs(low(2) - x) <= 0.25 * a and side * (p - x) <= 0.8 * a and "large orders" not in t]
+    at = [(abs(low(2) - x), x, t) for x, t in m.marks if side * (p - x) > 0 and abs(low(2) - x) <= 0.25 * a and side * (p - x) <= 0.8 * a and "large orders" not in t
+          and not any(c.side == -side and c.low <= x <= c.high for c in m.crowds)]      # much volume is no support where the other side led
     if at:
         _, x, t = min(at)
         seen.append((min(low(3), x - 0.2 * a) if side > 0 else max(low(3), x + 0.2 * a), f"holds at {t}"))

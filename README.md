@@ -30,6 +30,14 @@ For power cuts: open **Actions**, then **Live paper test**, then **Run workflow*
 
 It uses as many hours of the account's included GitHub time as the test lasts. It is meant for single tests like this one, not for running all year.
 
+### In this version, not in the one-week test
+
+- **Where, who, how long.** Every price is asked three questions: did much trade there, was one side in a hurry, did price stay? The orders of all exchanges count. Where buyers led and price stayed, a pullback has support. Where the other side led, a level with much volume no longer counts as support.
+- **The sweep of a level that many see.** A floor touched at least twice, taken out, regained, and the small high before the fall broken. The simple sweep of the last candle still counts too.
+- **Binance Futures**, the largest Bitcoin market, with `binance_futures = true`. Binance refuses computers in some countries, among them the USA, where GitHub's stand. Switch it on only on a computer in a country that Binance serves, such as India.
+
+None of this has been tested on the live market yet.
+
 ### The one-week test
 
 **One-week live paper test** runs for 168 hours in parts of four hours. Each part starts the next one from the same version of the code, so the rules cannot change on the way. It can move between GitHub's computers and your own server: cancel the part that runs, then start the workflow again with the same name of the test and the other place. The account carries on where it was, and the break is shown as a gap.

@@ -74,11 +74,11 @@ def _old_ticker(m: dict, ts: float, spot: float) -> list[Event]:
             Quote(s, ts, _f(q.get("best_bid")), _f(q.get("bid_size")), _f(q.get("best_ask")), _f(q.get("ask_size")))]
 
 
-def binance(m: dict) -> list[Event]:
+def binance(m: dict, venue: str = "binance") -> list[Event]:
     m = m.get("data", m)                     # several markets on one line come wrapped
     if m.get("e") != "aggTrade":
         return []
-    return [Trade("binance", _when(m["T"]), _f(m["p"]), _f(m["q"]), -1 if m["m"] else 1)]      # m: the buyer was waiting, so the seller was in a hurry
+    return [Trade(venue, _when(m["T"]), _f(m["p"]), _f(m["q"]), -1 if m["m"] else 1)]      # m: the buyer was waiting, so the seller was in a hurry
 
 
 def bybit(m: dict) -> list[Event]:
@@ -157,6 +157,10 @@ TRADES = {
 }
 
 
+# The address for trades since Binance split its futures lines into public, market and private.
+BINANCE_FUTURES = ("wss://fstream.binance.com/market/ws/btcusdt@aggTrade", [], partial(binance, venue="binancef"), None)
+
+
 # -- gold and silver ----------------------------------------------------------------------------
 @dataclass(frozen=True, slots=True)
 class Sources:
@@ -191,7 +195,8 @@ def sources(asset: Asset) -> Sources:
             "deribit": ("wss://www.deribit.com/ws/api/v2", [{"jsonrpc": "2.0", "id": 1, "method": "public/subscribe", "params": {"channels": ["trades.SILVER_USDC-PERPETUAL.100ms"]}}],
                         partial(deribit, dollars=False), None),
         }, (("slvon", "SLVONUSD", 0.1),), "", "XAG-USDT-SWAP", 0.01)
-    return Sources(dict(TRADES), binance="BTCUSDT")
+    more = {"binancef": BINANCE_FUTURES} if "binancef" in dict(asset.venues) else {}
+    return Sources({**TRADES, **more}, binance="BTCUSDT")
 
 
 def okx_size(inst: str, rest: str = OKX) -> float:

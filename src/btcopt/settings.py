@@ -29,6 +29,7 @@ class Settings:
     history_days: int = 45             # 1-minute candles used to set the starting odds and the volatility forecast
     data_dir: str = "data"
     markets: str = "BTC,GOLD,SILVER"
+    binance_futures: bool = False      # only on a computer in a country that Binance serves, such as India; never through a detour
 
     @classmethod
     def load(cls, path: str | Path | None) -> "Settings":

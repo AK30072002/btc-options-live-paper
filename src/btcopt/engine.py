@@ -9,6 +9,7 @@ from math import sqrt
 import numpy as np
 
 from . import ideas
+from .crowd import Profile
 from .desk import BESIDE, GONE, Desk
 from .feeds import Event
 from .forecast import History, Start, VolForecast, fit_start, frames_say, sign
@@ -68,6 +69,8 @@ class Engine:
         self.today: list[tuple[float, float, float]] = []      # high, low and dollars of each finished minute since midnight UTC
         self._traded = 0.0
         self.levels: tuple[float, float, float] | None = None  # yesterday's value area
+        self.who, self.who_before = Profile(), Profile()       # where trade was, who was in a hurry and how long: today and yesterday, all exchanges
+        self.crowds: list = []
         self.recent: deque[tuple[float, float, float]] = deque(maxlen=110)     # time, high and low of the last finished minutes
         self.oi: deque[tuple[float, float]] = deque(maxlen=2000)
         self.tracks: list[ideas.Track] = []
@@ -100,8 +103,19 @@ class Engine:
         self.vol.fit(m)
         if self._last_minute:
             self.vol.last = self._last_minute        # the forecast now follows the price we trade against
+        self._crowd_before(m)
         self.start_odds = fit_start(m)
         self.odds = LiveOdds.from_history(self.start_odds)
+
+    def _crowd_before(self, m: History) -> None:
+        """Yesterday and the part of today before the start, from the exchange that also says who was in a hurry."""
+        if m.taker_buy is None or not len(m) or not self._last_minute:
+            return
+        x = self._last_minute / float(m.c[-1])
+        for p, d in ((self.who_before, self._day - 1), (self.who, self._day)):
+            for i in np.flatnonzero(m.ts // 86400 == d):
+                b = float(m.taker_buy[i])
+                p.candle(float(m.h[i]) * x, float(m.l[i]) * x, b, float(m.value[i]) - b)
 
     def _new_day(self, ts: float, price: float) -> None:
         d = int(ts // 86400)
@@ -109,6 +123,7 @@ class Engine:
             if self.today:
                 self.levels = ideas.value_area(*zip(*self.today)) or self.levels
             self.today = []
+            self.who_before, self.who = self.who, Profile()
             self._day, self._pv, self._vv, self._day_open, self._steps, self._count = d, 0.0, 0.0, price, 0.0, 0
 
     def _minute_done(self, ts: float, close: float) -> None:
@@ -135,6 +150,8 @@ class Engine:
             self.eyes[e.venue].depth(e)
         elif isinstance(e, Trade):
             self.board.add(e)
+            if self.price:
+                self.who.trade(self.price, e.price * e.btc, e.side)      # at the price we trade against, whatever that exchange shows
             if e.venue in self.eyes:
                 self.eyes[e.venue].trade(e)
             if e.venue == "delta":
@@ -205,6 +222,7 @@ class Engine:
             k = done["1m"]
             self._minute_done(k.start, k.close)
             self.today.append((k.high, k.low, self._traded))
+            self.who.minute(k.high, k.low)
             self.recent.append((k.start, k.high, k.low))
             self._traded = 0.0
             self._each_minute(ts)
@@ -276,7 +294,7 @@ class Engine:
         extra = dict(levels=self.levels, lately=(min(x[1] for x in near), max(x[0] for x in near)), pocket=ideas.pocket(seen, price, atr), tired=ideas.tired([c.close for c in seen[-24:]]),
                      absorbed=self._trapped[0], interest=self._trapped[1], walls=standing(list(self.eyes.values()), price), now15=self.board.push(now, 15), cost=self._cost(price),
                      marks=self.marks + [(max(c.high for c in before), "the last hour's high"), (min(c.low for c in before), "the last hour's low")]
-                     + [(x, "a zone of large orders") for z in self.zones[side][-4:] if now - z.made > 600 for x in (z.low, z.high)], reach=self._reach, stuck=self._stuck)
+                     + [(x, "a zone of large orders") for z in self.zones[side][-4:] if now - z.made > 600 for x in (z.low, z.high)], reach=self._reach, stuck=self._stuck, crowds=self.crowds)
         box = [(h, l) for t, h, l in self.recent if now - 6000 < t <= now - 660]      # the 90 minutes before the last ten
         extra["pace"] = pace([c.close for c in list(f1.done)[-60:]] + [price], min(x[1] for x in box), max(x[0] for x in box), atr) if len(box) > 60 else None
         if live:
@@ -444,6 +462,7 @@ class Engine:
         self._trapped = ideas.absorbed(self.minutes, a), ideas.interest(self.oi, now)
         q = self.moment.pace if self.moment else None
         self.paced[q.state if q else "starting"] = self.paced.get(q.state if q else "starting", 0) + 1
+        self.crowds = self.who.crowds() + self.who_before.crowds()
         self.marks, self._effect = self._marked(now), ideas.effect(self.minutes, a)
         sd = self.vol.move(now, now + 3 * 3600, self.price)
         self._reach = sd * self.price if sd else float("inf")
@@ -506,7 +525,7 @@ class Engine:
         return dict(first=self.first, last=self.last, gaps=self.gaps, desk=self.desk.dump(), odds=self.odds.dump(), minutes=self.minutes, events=list(self.events),
                     live=eye(self.live_eye), closed=eye(self.closed_eye), start=dict(w=self.start_odds.w, sd=self.start_odds.sd, checks=self.start_odds.checks, right=self.start_odds.right),
                     quality=self.vol.quality, venues={k: f.dump() for k, f in self.board.flows.items()},
-                    flip=self.flip, levels=self.levels, tracks=[asdict(t) for t in self.tracks], n=self._n,
+                    flip=self.flip, levels=self.levels, who=dict(day=self._day, now=self.who.dump(), before=self.who_before.dump()), tracks=[asdict(t) for t in self.tracks], n=self._n,
                     walls={v: e.count for v, e in self.eyes.items()}, pairs=self.pairs, old=eye(self.old_eye), paced=self.paced, steps=self.steps.dump())
 
     def load(self, d: dict, resume: float | None = None) -> None:
@@ -523,6 +542,8 @@ class Engine:
         self.start_odds = Start(**d["start"])
         self.flip, self._n = d.get("flip", 0.0), d.get("n", 0)
         self.levels = tuple(d["levels"]) if d.get("levels") else self.levels
+        if (w := d.get("who")) and w["day"] == self._day:
+            self.who, self.who_before = Profile.load(w["now"]), Profile.load(w["before"])
         self.tracks = [ideas.Track(**t) for t in d.get("tracks", [])]
         self._open_tracks = [t for t in self.tracks if not t.end]
         for v, c in d.get("walls", {}).items():
