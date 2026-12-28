@@ -1,0 +1,56 @@
+# Records the live order books beside the one-week test: sudden changes, wall reactions, breakouts, and what price did next.
+# Own connections to public feeds, no login. It writes only to the branch "book" and never starts, stops or changes the test.
+name: Order book recorder
+
+on:
+  schedule:                 # only a safety net: GitHub's timer can be hours late. Normally each part starts the next one
+    - cron: "37 */3 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: book               # one part at a time
+
+jobs:
+  record:                   # five and a half hours
+    permissions:
+      contents: write       # the branch "book"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    outputs:
+      on: ${{ steps.day.outputs.on }}
+    steps:
+      - id: day
+        run: '[ "$(date +%Y%m%d%H)" -le 2027010308 ] && echo "on=yes" >> "$GITHUB_OUTPUT" || echo "The week is over."'
+      - if: steps.day.outputs.on
+        uses: actions/checkout@v4
+        with:
+          ref: recorder
+      - if: steps.day.outputs.on
+        uses: actions/checkout@v4
+        with:
+          ref: book
+          path: out
+      - if: steps.day.outputs.on
+        run: |
+          python3 -m venv .venv && .venv/bin/pip install -q .
+          git -C out config user.name "AJAIKRISHNA V A"
+          git -C out config user.email "ajaikrishna15718@gmail.com"
+          ./record-loop.sh
+
+  next:                     # may start the next part of this recorder, nothing else
+    needs: record
+    if: ${{ !cancelled() && needs.record.outputs.on }}
+    permissions:
+      actions: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - env:
+          TOKEN: ${{ github.token }}
+          WENT: ${{ needs.record.result }}
+        run: |
+          [ "$WENT" = success ] || sleep 300
+          curl -sSf --retry 5 --retry-all-errors -X POST -H "Authorization: Bearer $TOKEN" -H "Accept: application/vnd.github+json" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/workflows/book.yml/dispatches" -d '{"ref":"main"}'
