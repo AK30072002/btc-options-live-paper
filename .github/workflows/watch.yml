@@ -1,22 +1,25 @@
 # Notes beside the one-week test: why each trade and signal went as it did, large moves that were missed, and the news.
-# It reads the published results and public pages, and writes only to the branch "watch". It cannot start, stop or change the test.
+# It reads the published results and public pages, and writes only to the branch "watch". It never starts, stops or changes the test.
 name: Watcher
 
 on:
-  schedule:                 # GitHub can be late or skip one. The test keeps three hours of messages, so nothing is lost
-    - cron: "7,27,47 * * * *"
+  schedule:                 # only a safety net: GitHub's timer can be late or skip a turn. Normally each part starts the next one
+    - cron: "7 */2 * * *"
   workflow_dispatch:
 
-permissions:
-  contents: write           # the branch "watch"
+permissions: {}
 
 concurrency:
-  group: watch
+  group: watch              # one part at a time
 
 jobs:
-  notes:
+  notes:                    # every 20 minutes, for five and a half hours
+    permissions:
+      contents: write       # the branch "watch"
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 350
+    outputs:
+      on: ${{ steps.day.outputs.on }}
     steps:
       - id: day
         run: '[ "$(date +%Y%m%d)" -le 20270105 ] && echo "on=yes" >> "$GITHUB_OUTPUT" || echo "The week is over."'
@@ -32,15 +35,22 @@ jobs:
       - if: steps.day.outputs.on
         run: |
           python3 -m venv .venv && .venv/bin/pip install -q .
-          git fetch -q --depth 1 origin results
-          git show FETCH_HEAD:state.json > /tmp/state.json
-          git show FETCH_HEAD:README.md > /tmp/report.md
-          .venv/bin/watch --state /tmp/state.json --readme /tmp/report.md --out out
-          cd out
-          git config user.name "AJAIKRISHNA V A"
-          git config user.email "ajaikrishna15718@gmail.com"
-          git checkout -q --orphan new
-          git add -A
-          git commit -qm "Notes $(TZ=Asia/Kolkata date '+%d %b %H:%M')"
-          git push -q -f origin new:watch
-          cat README.md >> "$GITHUB_STEP_SUMMARY"
+          git -C out config user.name "AJAIKRISHNA V A"
+          git -C out config user.email "ajaikrishna15718@gmail.com"
+          ./watch-loop.sh
+
+  next:                     # may start the next part of this watcher, nothing else
+    needs: notes
+    if: ${{ !cancelled() && needs.notes.outputs.on }}
+    permissions:
+      actions: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - env:
+          TOKEN: ${{ github.token }}
+          WENT: ${{ needs.notes.result }}
+        run: |
+          [ "$WENT" = success ] || sleep 300
+          curl -sSf --retry 5 --retry-all-errors -X POST -H "Authorization: Bearer $TOKEN" -H "Accept: application/vnd.github+json" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/workflows/watch.yml/dispatches" -d '{"ref":"main"}'
