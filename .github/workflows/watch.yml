@@ -1,0 +1,46 @@
+# Notes beside the one-week test: why each trade and signal went as it did, large moves that were missed, and the news.
+# It reads the published results and public pages, and writes only to the branch "watch". It cannot start, stop or change the test.
+name: Watcher
+
+on:
+  schedule:                 # GitHub can be late or skip one. The test keeps three hours of messages, so nothing is lost
+    - cron: "7,27,47 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write           # the branch "watch"
+
+concurrency:
+  group: watch
+
+jobs:
+  notes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - id: day
+        run: '[ "$(date +%Y%m%d)" -le 20270105 ] && echo "on=yes" >> "$GITHUB_OUTPUT" || echo "The week is over."'
+      - if: steps.day.outputs.on
+        uses: actions/checkout@v4
+        with:
+          ref: watcher
+      - if: steps.day.outputs.on
+        uses: actions/checkout@v4
+        with:
+          ref: watch
+          path: out
+      - if: steps.day.outputs.on
+        run: |
+          python3 -m venv .venv && .venv/bin/pip install -q .
+          git fetch -q --depth 1 origin results
+          git show FETCH_HEAD:state.json > /tmp/state.json
+          git show FETCH_HEAD:README.md > /tmp/report.md
+          .venv/bin/watch --state /tmp/state.json --readme /tmp/report.md --out out
+          cd out
+          git config user.name "AJAIKRISHNA V A"
+          git config user.email "ajaikrishna15718@gmail.com"
+          git checkout -q --orphan new
+          git add -A
+          git commit -qm "Notes $(TZ=Asia/Kolkata date '+%d %b %H:%M')"
+          git push -q -f origin new:watch
+          cat README.md >> "$GITHUB_STEP_SUMMARY"
