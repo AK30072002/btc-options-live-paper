@@ -161,7 +161,7 @@ class Market:
             self.sec[3] = o[1] * o[2]
         most = self.big.large()
         self.big.add(o[4], o[2])
-        if most and o[2] >= max(most, 0.5 * self.half / max(1, len(self.total)) * 60):       # and at least half of a usual minute
+        if most and o[2] >= max(most, 0.1 * self.half / max(1, len(self.total)) * 60):       # and at least a tenth of what usually trades in a minute
             self.say("order", o[1], o[3], o[2], ts=o[0] / 1e6, venue=venue, rest=1.0, detail=f"{venue}, one order")
 
     def _deep(self, e: Depth) -> None:
