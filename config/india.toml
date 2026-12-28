@@ -1,0 +1,16 @@
+# The same rules as settings.toml, for a computer in India, where Binance also serves its futures.
+capital = 50000
+risk_per_trade = 1250       # 2.5% of the fund; a scalp half of it, a pullback trade two fifths
+risk_together = 2500
+day_loss = 10000
+bench_after = 30
+
+# An order waits this many seconds between bid and ask. If nobody sells to it, there is no trade. 0 pays the asking price.
+wait = 60
+# A trade is skipped if its costs, there and back, are more than this share of the setup's own target.
+max_cost = 0.20
+# Leave an order-flow trade when the orders turn round, a wall test when its wall is gone, and protect a large gain.
+early_exit = true
+
+# Binance Futures, the largest Bitcoin market.
+binance_futures = true

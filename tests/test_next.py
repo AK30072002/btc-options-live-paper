@@ -90,3 +90,28 @@ def test_binance_futures_only_when_switched_on():
     b.engines["BTC"].on(t)
     assert (t.venue, t.side) == ("binancef", -1) and b.engines["BTC"].board.flows["binancef"].sold > 25_000
     assert b.engines["BTC"].board.ready(t.ts) == []                                           # an exchange that sends nothing, or too little so far, does not count
+
+
+def test_the_settings_for_india_are_the_same_rules_with_binance_futures():
+    a, b = Settings.load("config/settings.toml"), Settings.load("config/india.toml")
+    assert b.binance_futures and not a.binance_futures and replace(b, binance_futures=False) == a
+
+
+def test_the_check_lists_binance_futures_when_it_is_switched_on(monkeypatch, capsys):
+    import asyncio
+
+    from btcopt import cli
+    seen = []
+
+    def feed(a, src, *k, **kw):
+        seen.append(set(src.sockets))
+        return []
+
+    async def nothing():
+        return None
+    monkeypatch.setattr(cli, "feed", feed)
+    monkeypatch.setattr(cli.feeds, "poll_option_trades", lambda *a: nothing())
+    monkeypatch.setattr(cli.feeds, "chain", lambda: ([type("C", (), dict(expiry=4e9, strike=1.0, symbol="C-BTC-1-311299"))()], []))
+    for on in (True, False):
+        asyncio.run(cli._check(0, "BTC", on))
+        assert ("Binance Futures" in capsys.readouterr().out) == on == ("binancef" in seen[-1])

@@ -38,6 +38,8 @@ It uses as many hours of the account's included GitHub time as the test lasts. I
 
 None of this has been tested on the live market yet.
 
+On Windows in India: download this branch as a ZIP file, unpack it, install Python from python.org and open `windows-check.bat`. It tries every price feed for half a minute, Binance Futures included, and starts no test. The settings for it are in `config/india.toml`.
+
 ### The one-week test
 
 **One-week live paper test** runs for 168 hours in parts of four hours. Each part starts the next one from the same version of the code, so the rules cannot change on the way. It can move between GitHub's computers and your own server: cancel the part that runs, then start the workflow again with the same name of the test and the other place. The account carries on where it was, and the break is shown as a gap.

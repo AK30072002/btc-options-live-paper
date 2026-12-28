@@ -19,7 +19,7 @@ from statistics import median
 
 from . import feeds, report
 from .engine import Engine
-from .market import ASSETS, Asset, Depth, Mark, OptionTrade, Quote, Trade
+from .market import ASSETS, Asset, Depth, Mark, OptionTrade, Quote, Trade, with_binance_futures
 from .options import parse_symbol
 from .settings import Settings
 from .together import Book, markdown_all, write_all
@@ -319,7 +319,13 @@ def fetch(tag: str, base: Path, at: Path | None = None) -> Path:
 
 
 def awake(seconds: float) -> subprocess.Popen | None:
-    """Asks Linux or macOS not to fall asleep while the test runs."""
+    """Asks the computer not to fall asleep while the test runs."""
+    if sys.platform == "win32":
+        import ctypes
+
+        ctypes.windll.kernel32.SetThreadExecutionState(0x80000001)      # until this program ends
+        print("The computer will stay awake by itself until the test ends. Do not close the lid.")
+        return None
     n = str(int(seconds) + 60)
     for cmd in (["systemd-inhibit", "--what=idle:sleep", "--who=btc", "--why=12-hour paper test", "sleep", n], ["caffeinate", "-i", "-t", n]):
         if shutil.which(cmd[0]):
@@ -444,8 +450,9 @@ async def _books(seconds: float, markets: str, at: Path) -> int:
     return 0
 
 
-async def _check(seconds: float, markets: str) -> int:
+async def _check(seconds: float, markets: str, futures: bool = False) -> int:
     st, got, ok = feeds.Status(), {}, True
+    assets = {k: with_binance_futures(a) if futures else a for k, a in ASSETS.items()}
     cs, ev = feeds.chain()
     now, spot = time.time(), next((e.spot for e in ev if isinstance(e, Mark) and e.spot), 0.0)
     near = {c.symbol for c in sorted((c for c in cs if c.expiry > now + 3600), key=lambda c: (c.expiry, abs(c.strike - spot)))[:6]}
@@ -459,7 +466,7 @@ async def _check(seconds: float, markets: str) -> int:
     jobs = [feeds.poll_option_trades(lambda: near, partial(keep, "BTC"), st)]
     keys = [k.strip() for k in markets.split(",")]
     for k in keys:
-        a = ASSETS[k]
+        a = assets[k]
         jobs += feed(a, feeds.sources(a), partial(keep, k), partial(keep, k), st, feeds.REST, feeds.SOCKET, feeds.OKX, None, lambda: [x for _, x in exps[:2]])
     ts = [asyncio.create_task(j) for j in jobs]
     await asyncio.sleep(seconds)
@@ -467,7 +474,7 @@ async def _check(seconds: float, markets: str) -> int:
         t.cancel()
     await asyncio.gather(*ts, return_exceptions=True)
     for k in keys:
-        a = ASSETS[k]
+        a = assets[k]
         q, m = [e for e in got.get((k, "quotes"), []) if e.symbol == a.perp], [e for e in got.get((k, "marks"), []) if e.symbol == a.perp]
         print(f"== {a.name}: {len(q)} quotes of {a.perp}, last {q[-1].bid if q else '-'} / {q[-1].ask if q else '-'}; open interest {m[-1].oi if m else '-'}")
         n = 0
@@ -536,7 +543,7 @@ def main(argv: list[str] | None = None) -> int:
     if a.cmd == "check":
         if a.books:
             return asyncio.run(_books(a.seconds, cfg.markets, Path(a.books)))
-        return _markets() if a.markets else asyncio.run(_raw(a.seconds) if a.raw else _check(a.seconds, cfg.markets))
+        return _markets() if a.markets else asyncio.run(_raw(a.seconds) if a.raw else _check(a.seconds, cfg.markets, cfg.binance_futures))
     if a.cmd == "demo":
         from .sim import play_all
         folder = Path(cfg.data_dir) / "demo"
