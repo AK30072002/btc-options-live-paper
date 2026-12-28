@@ -1,0 +1,18 @@
+# Runs when the branch "recorder" changes: the tests, and one and a half minutes of real order books. It cannot touch the test or its results.
+name: Recorder check
+on:
+  push:
+    branches: [recorder]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -m venv .venv && .venv/bin/pip install -q ".[dev]"
+      - run: .venv/bin/python -m pytest -q tests/test_recorder.py
+      - run: |
+          mkdir out && time .venv/bin/record run --out out --seconds 100 --every 40
+          .venv/bin/record page --out out && cat out/README.md && cat out/lines.json && ls -laR out
