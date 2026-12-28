@@ -83,6 +83,14 @@ def test_how_it_ended(ups, move, end, want):
     assert c.flip > 0 if want == "wrong" else True
 
 
+def test_closed_too_early():
+    c, ch = after([49950] * 30 + [50510] * 270, side=1)
+    cases.look(c, ch, archive.Orders(market()), [])
+    c.trade = dict(counts=True, exit_ts=c.ts + 600, net=-85.0, gross=93.0, reason="the 15m and 1h trend turned", best=20.0)
+    cases.judge(c, ch, c.ts + 5 * 3600)
+    assert c.result == "early" and "reached the target 2" in c.told
+
+
 def test_too_early_to_say():
     c, ch = after([49900] * 5 + [49790] * 30, move=-210.0)
     c.end = c.ts + 420

@@ -101,8 +101,8 @@ def reasons(why: str, side: int) -> list[str]:
 
 
 FIRST = {     # which warning explains an ending best, the strongest first
-    "wrong": "move4h candle move1h orders weak sideways late event news way place average again quiet tight far", "wait": "move4h candle move1h orders weak sideways late event news way place average again quiet tight far",
-    "shaken": "tight event news late place quiet move1h candle orders weak", "turned": "way far event news move4h late place orders candle sideways weak quiet tight",
+    "wrong": "move4h candle move1h orders weak sideways late event way place average again quiet tight far news", "wait": "move4h candle move1h orders weak sideways late event way place average again quiet tight far news",
+    "shaken": "tight event late place quiet move1h candle orders weak news", "turned": "way far event move4h late place orders candle sideways weak quiet tight news",
     "nothing": "quiet far sideways weak way", "costs": "costs far quiet way sideways", "early": "move4h sideways move1h orders candle weak late way",
 }
 
@@ -247,6 +247,11 @@ def judge(c: Case, ch: Chart, now: float) -> None:
         c.told = f"Price reached the target {_num(c.target, k)} away."
     elif net > 0:
         c.result, c.told = "gain", "It was closed with a gain before the target."
+    elif t and hit not in ("stop-loss", "target", "time is up"):
+        go = ch.touch(end, seen, s, c.price, c.stop, c.target)
+        c.result = "early"
+        c.told = f"Closed because {hit}." + (f" At its best it was {_num(best, k)} in profit." if best > 0 else "") + {
+            "target": f" Had it stayed, it would have reached the target {(go[1] - end) / 60:.0f} minutes later. The direction was right.", "stop": " Had it stayed, it would have hit the stop."}.get(go[0], "")
     elif (t and t["gross"] > 0) or (not t and c.move > 0):
         c.result, c.told = "costs", "Price went the right way, but not far enough to pay the costs."
     elif hit == "stop-loss":
@@ -262,10 +267,8 @@ def judge(c: Case, ch: Chart, now: float) -> None:
                 f"Price went at most {_num(best, k)} the right way, then to the stop. After that it stayed near the stop."
         else:
             c.result, c.told = "wait", f"Price went at most {_num(best, k)} the right way, then to the stop."
-    elif hit == "time is up":
-        c.result, c.told = "nothing", f"In the time allowed, price went at most {_num(best, k)} the right way and {_num(worst, k)} the wrong way."
     else:
-        c.result, c.told = "early", f"Closed because {hit}. At its best it was {_num(best, k)} in profit." if best > 0 else f"Closed because {hit}."
+        c.result, c.told = "nothing", f"In the time allowed, price went at most {_num(best, k)} the right way and {_num(worst, k)} the wrong way."
     if c.flip is None:
         w, at, m = ch.touch(c.ts, min(now, c.until), -s, c.price, c.stop, c.target)
         if w != "time" or now >= c.until:

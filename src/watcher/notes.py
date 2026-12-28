@@ -114,7 +114,7 @@ def full(c: Case, picture_at: str = "") -> str:
     good, bad, h = c.facts.get("after", (0, 0, 0))
     if h:
         lines.append(f"In the {h:.1f} hours after the end, measured from the entry, price went at most {price(max(good, 0), k)} the right way and {price(max(bad, 0), k)} the wrong way.")
-    out += [*(f"- {x}" for x in lines), "", "<details><summary>Candles and orders at that second</summary>", "", facts(c), "", "</details>", ""]
+    out += ["**The numbers:**", "", *(f"- {x}" for x in lines), "", "<details><summary>Candles and orders at that second</summary>", "", facts(c), "", "</details>", ""]
     return "\n".join(out)
 
 
