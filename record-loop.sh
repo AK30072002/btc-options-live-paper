@@ -8,7 +8,7 @@ send() {
 all="${1:-19500}"
 .venv/bin/record run --out out --seconds "$all" &
 job=$!
-n=0 good=0 next=240
+n=0 good=0 next=360
 while kill -0 $job 2> /dev/null; do
   sleep 5
   if [ $SECONDS -ge $next ]; then
