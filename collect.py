@@ -1,20 +1,30 @@
-"""Hourly candles of a year (Bitcoin, gold) and 1-minute candles of 27 December with buyers and sellers, from Binance's public data site."""
-import gzip, json, time, urllib.request
-H = "https://data-api.binance.vision/api/v3/klines"
+"""Does the movement forecast of gold follow when the market opens on Monday? The frozen version of the program is asked, with candles up to four moments."""
+import tempfile, time
+from pathlib import Path
+from btcopt import feeds, ideas
+from btcopt.cli import Run
+from btcopt.engine import Engine
+from btcopt.market import GOLD, SILVER
+from btcopt.options import endings
+from btcopt.settings import Settings
 
-
-def rows(sym, step, a, z):
-    size = {"1h": 3600, "1m": 60}[step]
-    while a < z:
-        d = json.loads(urllib.request.urlopen(urllib.request.Request(f"{H}?symbol={sym}&interval={step}&limit=1000&startTime={a * 1000}&endTime={z * 1000 - 1}", headers={"User-Agent": "study"}), timeout=20).read())
-        if not d:
-            return
-        for r in d:
-            yield [r[0] // 1000, *(float(r[k]) for k in (1, 2, 3, 4, 7, 10))]
-        a = d[-1][0] // 1000 + size
-
-
-Z = int(time.time()) // 3600 * 3600
-out = {"btc_h": list(rows("BTCUSDT", "1h", Z - 365 * 86400, Z)), "gold_h": list(rows("PAXGUSDT", "1h", Z - 365 * 86400, Z)), "btc_m": list(rows("BTCUSDT", "1m", 1798329600, Z))}
-print({k: len(v) for k, v in out.items()})
-gzip.open("hours.json.gz", "wt").write(json.dumps(out))
+cfg = Settings.load("rules/config/settings.toml")
+run = Run(cfg, Path(tempfile.mkdtemp()), 1, "", None, None)
+T = {"04:30": 1798412400, "05:31": 1798416069, "06:01": 1798417902, "07:14": 1798422294, "now": time.time()}
+for a in (GOLD, SILVER):
+    for name, now in T.items():
+        src, en = feeds.sources(a), Engine(cfg, a)
+        recent, *rest = run.read(a, src, now)
+        run.warm(en, src, recent, *rest)
+        p = float(recent.c[-1])
+        sd = {h: 100 * (en.vol.move(now, now + h * 3600, p) or 0) for h in (1, 8, 72)}
+        f5 = en.frames["5m"]
+        lows = {}
+        for k in ("1h", "4h"):
+            c = list(en.frames[k].done)
+            hi, lo = ideas._pivots([x.high for x in c], [x.low for x in c])
+            lows[k] = sorted(round(p - c[i].low, 2) for i in lo if c[i].low < p)[:5]
+        atr = sum(c.high - c.low for c in list(f5.done)[-14:]) / 14
+        print(f"{a.name} {name}: price {p:.2f}, last candle {time.strftime('%H:%M', time.gmtime(recent.ts[-1] + 19800))}, one standard deviation 1h {sd[1]:.3f}%  8h {sd[8]:.3f}%  72h {sd[72]:.3f}%, 5m range {atr:.2f}, distance to lows {lows}")
+        for stop in (1.5 * atr, 3 * atr):
+            print("    stop %.2f:" % stop, ", ".join(f"target {r}x: {endings(now, now + 72 * 3600, stop, r * stop, sd[72] / 100 * p, 0.0, 6 * 3600.0).share(1):.0%}" for r in (2, 3, 4, 6)), flush=True)

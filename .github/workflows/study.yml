@@ -12,8 +12,8 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - run: python3 collect.py
-      - run: |
-          git config user.name "AJAIKRISHNA V A"
-          git config user.email "ajaikrishna15718@gmail.com"
-          git add hours.json.gz && git commit -qm "Hours of a year" && git push -q
+      - uses: actions/checkout@v4
+        with:
+          ref: week-1
+          path: rules
+      - run: python3 -m venv v && v/bin/pip install -q ./rules && v/bin/python collect.py
