@@ -94,8 +94,8 @@ def test_too_early_to_say():
 def test_warnings_of_a_buy_in_a_falling_market():
     fall = np.r_[50000 + 8 * np.sin(np.arange(1760)), 50000 - 4 * np.arange(240)]
     c = case(price=float(fall[-1]), why="1h sideways, 4h sideways; 15m sweep of the last low; 5m entry")
-    cases.look(c, Chart(rows(fall)), archive.Orders(market()), [dict(ts=c.ts - 60, title="US CPI", source="Calendar", markets=["BTC"], planned=True)])
-    assert {"move4h", "move1h", "candle", "weak", "sideways", "event"} <= set(c.warn)
+    cases.look(c, Chart(rows(fall)), archive.Orders(market()), [dict(ts=c.ts - 60, title="US CPI", source="Calendar", markets=["BTC"], planned=True), dict(ts=c.ts - 60, title="up", source="x", markets=["BTC"], planned=False, tone=dict(BTC=1))])
+    assert {"move4h", "move1h", "candle", "weak", "sideways", "event"} <= set(c.warn) and "news" not in c.warn
     c.result = "wrong"
     assert cases.cause(c)[0] == "move4h"
     s = case(price=float(fall[-1]), side=-1)

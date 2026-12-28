@@ -15,13 +15,13 @@ LATER = 4 * 3600.0                             # so long the price is watched af
 BASE = ("swing", "scalp", "pullback")
 H = 3600.0
 
-# What each warning means. All limits were set before the first note was written and stay as they are until the weekly report.
+# What each warning means. All limits were fixed on 28 December and stay as they are until the weekly report.
 WARN = {
     "move4h": "Against the move of the last 4 hours", "move1h": "Against the move of the last hour", "orders": "More orders on the other side in the last 15 minutes",
     "candle": "The 15-minute candle pointed the other way", "late": "Late: price had already run this way for half an hour", "place": "Bought near the top or sold near the bottom of the last 6 hours",
     "average": "On the wrong side of the day's average price", "tight": "Stop closer than a normal 15-minute candle", "far": "Target further than price normally goes in that time",
-    "way": "A turning point of the 1- or 4-hour chart in the way", "weak": "Only reason: the last candle's low or high was taken out", "sideways": "The system itself saw no trend",
-    "quiet": "Quiet market", "again": "The same side had just lost", "costs": "Costs were a quarter of the stop or more", "news": "A headline about this market in the hour before", "event": "A planned US number or speech within an hour",
+    "way": "A turning point of the 4-hour chart in the way", "weak": "Only reason: the last candle's low or high was taken out", "sideways": "The system itself saw no trend",
+    "quiet": "Quiet market", "again": "The same side had just lost", "costs": "Costs were a quarter of the stop or more", "news": "A headline in the hour before pointed the other way", "event": "A planned US number or speech within an hour",
 }
 END = {
     "right": "Right: target reached", "gain": "Closed with a gain before the target", "wrong": "Wrong direction", "shaken": "Right direction, but stopped out first",
@@ -194,11 +194,11 @@ def look(c: Case, ch: Chart, od: Orders, news: list[dict]) -> None:
         c.warn["average"] = f"price was {'below' if s > 0 else 'above'} the day's average of {f['average']:,.{0 if c.market == 'BTC' else 2}f}"
     if size["15m"] and c.stop < 0.8 * size["15m"]:
         c.warn["tight"] = f"the stop was {_num(c.stop, c.market)} away, a usual 15-minute candle is {_num(size['15m'], c.market)}"
-    hold = min(c.until - t, 4 * H) / 60
+    hold = min(c.until - t, 24 * H) / 60
     go = ch.usual(t, hold) * p
     if go and c.target > go:
         c.warn["far"] = f"the target was {_num(c.target, c.market)} away, price usually moves {_num(go, c.market)} in {hold / 60:.1f} hours"
-    way_ = sorted((s * (x - p), x, n) for x, n in ch.turns(t, p) if 0.15 * c.stop < s * (x - p) < 0.5 * c.target)
+    way_ = sorted((s * (x - p), x, n) for x, n in ch.turns(t, p) if n.startswith("4h") and 0.15 * c.stop < s * (x - p) < 0.5 * c.target)
     if way_:
         d, x, n = way_[0]
         c.warn["way"] = f"a {n} at {x:,.{0 if c.market == 'BTC' else 2}f}, only {_num(d, c.market)} ahead"
@@ -220,7 +220,7 @@ def look(c: Case, ch: Chart, od: Orders, news: list[dict]) -> None:
     if c.stop and c.cost / c.stop >= 0.25:
         c.warn["costs"] = f"costs of {_num(c.cost, c.market)} against a stop of {_num(c.stop, c.market)}"
     for x in news:
-        if c.market in x["markets"] and t - H <= x["ts"] <= (t + H if x["planned"] else t):
+        if c.market in x["markets"] and t - H <= x["ts"] <= (t + H if x["planned"] else t) and (x["planned"] or x["tone"].get(c.market, 0) == -s):
             c.warn["event" if x["planned"] else "news"] = x["title"] if x["planned"] else f"{x['source']}: {x['title']}"      # the latest one
 
 

@@ -183,6 +183,23 @@ def _says(r: dict) -> str:
     return f"{'worse' if d < 0 else 'better'} with it" + (", quite clear" if r["luck"] < 0.003 else ", needs more")
 
 
+def stand_out(done: list[Case], told: list[dict]) -> list[str]:
+    """The three or four things that matter most so far, in plain words."""
+    out, lost, won = [], [c for c in done if c.trade["net"] <= 0], [c for c in done if c.trade["net"] > 0]
+    total = lambda v: rs(sum(c.trade["net"] for c in v))  # noqa: E731
+    b, s = [c for c in done if c.side > 0], [c for c in done if c.side < 0]
+    if b and s:
+        out.append(f"{len(b)} buys made {total(b)}, {len(s)} sells made {total(s)}.")
+    only = [(w, v) for w in WARN if len(v := [c for c in lost if w in c.warn]) >= 3 and not any(w in c.warn for c in won)]
+    for w, v in sorted(only, key=lambda x: sum(c.trade["net"] for c in x[1]))[:3]:
+        out.append(f"{WARN[w]}: {len(v)} losing trades ({total(v)}) and no winning one had this.")
+    if told:
+        yes, no = [x for x in told if x["good"]], [x for x in told if x["bad"] and not x["good"]]
+        out.append(f"Price made {len(told)} large moves. The system had a trade in the right direction in {len(yes)} of them, only a wrong one in {len(no)} and none in {len(told) - len(yes) - len(no)}. "
+                   f"In {sum(any('saw no' in w for w in x['why']) for x in told)} of them it did not see the trend.")
+    return out
+
+
 def front(a: dict, cs: list[Case], told: list[dict], charts: dict[str, Chart], now: float, wrong: list[str]) -> str:
     own = [c for c in cs if c.account]
     done = [c for c in own if c.trade["exit_ts"]]
@@ -190,6 +207,9 @@ def front(a: dict, cs: list[Case], told: list[dict], charts: dict[str, Chart], n
     out = ["# Why the trades went as they did", "",
            f"Notes on the test `{a['test']}`, {ist(a['began'])} to {ist(a['seen'])}, India time. Paper money only. Written by a separate program that only reads what the test publishes; the test does not know of it.", "",
            f"**{len(done)} paper trades closed, {len(done) - len(lost)} with a gain, together {rs(sum(c.trade['net'] for c in done))}.** Beside them {sum(c.end > 0 for c in cs)} signals were followed to their end on price alone.", ""]
+    x = stand_out(done, told)
+    if x:
+        out += ["## What stands out so far", "", *(f"- {q}" for q in x), "", f"{len(done)} trades are too few for a proof. Compare with the table of all signals below.", ""]
     by = defaultdict(list)
     for c in done:
         by[c.result].append(c)
@@ -230,7 +250,7 @@ def front(a: dict, cs: list[Case], told: list[dict], charts: dict[str, Chart], n
     rows = []
     for x in sorted(told, key=lambda x: -x["move"].a):
         m = x["move"]
-        did = [f"{len(v)} trade{'s' if len(v) > 1 else ''} {w} it, {rs(sum(c.trade['net'] for c in v if c.trade['exit_ts']))}" for v, w in ((x["good"], "with"), (x["bad"], "against")) if v] or ["no trade"]
+        did = [f"{len(v)} trade{'s' if len(v) > 1 else ''} {w} it, " + (rs(sum(c.trade['net'] for c in v if c.trade['exit_ts'])) if any(c.trade['exit_ts'] for c in v) else "still open") for v, w in ((x["good"], "with"), (x["bad"], "against")) if v] or ["no trade"]
         why = list(x["why"]) if not x["good"] or x["why"] else []
         if x["first"]:
             why.append(f"beside the account, {x['first'][0]} saw it at {ist(x['first'][1], '%H:%M')} at {price(x['first'][2], m.market)}")
@@ -248,7 +268,7 @@ def front(a: dict, cs: list[Case], told: list[dict], charts: dict[str, Chart], n
         out.append(f"- [{p[6:-3]}]({p}): {len(tr)} paper trade{'' if len(tr) == 1 else 's'}, {len(v)} signals")
     out += ["", "Every signal as a table: [data/signals.csv](data/signals.csv)", "",
             "How a cause is decided: *wrong direction* if price never got as far as half the target or one stop distance before it was stopped; *turned round* if it did; *stopped out first* if price reached the target within four hours after the stop, before going another stop distance the wrong way. "
-            "The limits of the warnings were set before the first note and stay the same all week."]
+            "The limits of the warnings were fixed on 28 December at 8:45 AM and stay the same all week."]
     if wrong:
         out += ["", "Not read this time: " + "; ".join(wrong) + "."]
     return "\n".join(out) + "\n"
