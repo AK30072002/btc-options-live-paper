@@ -268,7 +268,7 @@ def front(a: dict, cs: list[Case], told: list[dict], charts: dict[str, Chart], n
         out.append(f"- [{p[6:-3]}]({p}): {len(tr)} paper trade{'' if len(tr) == 1 else 's'}, {len(v)} signals")
     out += ["", "Every signal as a table: [data/signals.csv](data/signals.csv)", "",
             "How a cause is decided: *wrong direction* if price never got as far as half the target or one stop distance before it was stopped; *turned round* if it did; *stopped out first* if price reached the target within four hours after the stop, before going another stop distance the wrong way. "
-            "The limits of the warnings were fixed on 28 December at 8:45 AM and stay the same all week."]
+            "The limits of the warnings were fixed on the morning of 28 December and stay the same all week."]
     if wrong:
         out += ["", "Not read this time: " + "; ".join(wrong) + "."]
     return "\n".join(out) + "\n"
