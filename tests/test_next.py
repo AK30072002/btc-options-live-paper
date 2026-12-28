@@ -115,3 +115,38 @@ def test_the_check_lists_binance_futures_when_it_is_switched_on(monkeypatch, cap
     for on in (True, False):
         asyncio.run(cli._check(0, "BTC", on))
         assert ("Binance Futures" in capsys.readouterr().out) == on == ("binancef" in seen[-1])
+
+
+def test_binance_futures_second_way_in():
+    import asyncio
+
+    from btcopt import feeds
+
+    asked, got = [], []
+
+    def look(url):
+        asked.append(url)
+        n = int(url.split("fromId=")[1]) if "fromId" in url else 10
+        if len(asked) == 4:
+            raise ConnectionError("https://fapi.binance.com/fapi/v1/aggTrades: HTTP Error 451: ")
+        return [dict(a=i, p="50000.5", q="0.2", T=1798426500000 + i, m=i % 2 == 0) for i in range(n, n + 1 if len(asked) == 1 else n + 3)]
+    st = feeds.Status()
+    st.state["binancef"] = "reconnecting: TimeoutError"
+    asyncio.run(asyncio.wait_for(feeds.poll_binance_futures(got.append, st, every=0.0, look=look), 5))
+    assert [round((t.ts - 1798426500) * 1000) for t in got] == [11, 12, 13, 14, 15, 16] and [t.side for t in got] == [1, -1] * 3
+    assert st.state["binancef trades"] == "Binance does not serve this place" and len(asked) == 4      # a refusal is final
+
+
+def test_binance_futures_waits_while_the_stream_works():
+    import asyncio
+
+    from btcopt import feeds
+
+    async def go():
+        st, asked = feeds.Status(), []
+        st.state["binancef"] = "connected"
+        t = asyncio.create_task(feeds.poll_binance_futures(lambda e: None, st, look=asked.append))
+        await asyncio.sleep(0.05)
+        t.cancel()
+        return asked
+    assert asyncio.run(go()) == []

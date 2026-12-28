@@ -276,6 +276,8 @@ def feed(a: Asset, src: feeds.Sources, on, listed, st: feeds.Status, rest: str, 
                 size = src.okx_size
             p = partial(p, size=size)
         jobs.append(feeds.listen(f"{tag}{n}", u, h, p, ping, on, st, quiet=60 if a.options else 900))
+    if "binancef" in dict(a.venues):
+        jobs.append(feeds.poll_binance_futures(on, st))
     jobs += [feeds.listen(f"{tag}{n}", u, h, p, ping, on, st, quiet=60 if a.options else 900) for n, u, h, p, ping in feeds.book_lines(a, socket, bybit)]
     return jobs
 

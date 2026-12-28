@@ -376,6 +376,32 @@ async def poll_trades(out: Callable[[Event], None], st: Status, rest: str = REST
             await asyncio.sleep(5)
 
 
+async def poll_binance_futures(out: Callable[[Event], None], st: Status, rest: str = "https://fapi.binance.com", every: float = 1.5, look: Callable[[str], list] | None = None) -> None:
+    """The second way in, used only while the live stream does not connect (seen on 28 December 2026: the stream timed out, the normal address answered).
+    Every trade has a number, so none is missed and none comes twice. Where Binance refuses a place, that is final."""
+    look, last, name = look or partial(get, tries=1), None, "binancef trades"
+    while True:
+        if st.state.get("binancef") == "connected":
+            last, st.state[name] = None, "not needed, the stream works"
+            await asyncio.sleep(5)
+            continue
+        try:
+            rows = await asyncio.to_thread(look, f"{rest}/fapi/v1/aggTrades?symbol=BTCUSDT&limit={1000 if last else 1}" + (f"&fromId={last + 1}" if last else ""))
+            for r in rows if last else []:
+                st.count["binancef"] = st.count.get("binancef", 0) + 1
+                out(Trade("binancef", _when(r["T"]), _f(r["p"]), _f(r["q"]), -1 if r["m"] else 1))
+            last, st.state[name], st.last["binancef"] = int(rows[-1]["a"]) if rows else last, "connected", time.time()
+            if len(rows) < 1000:
+                await asyncio.sleep(every)
+        except (ConnectionError, KeyError, TypeError, ValueError) as x:
+            say = str(x)
+            st.state[name] = "Binance does not serve this place" if " 451" in say or " 403" in say else f"trying again: {say[:80]}"
+            log.warning("Binance Futures: %s", st.state[name])
+            if " 451" in say or " 403" in say:
+                return
+            await asyncio.sleep(120 if " 429" in say or " 418" in say else 5)
+
+
 async def poll_option_trades(symbols: Callable[[], set[str]], out: Callable[[Event], None], st: Status, rest: str = REST, every: float = 1.5) -> None:
     """The latest trades of the options that an order of ours is waiting on."""
     seen: dict[str, list[tuple]] = {}
