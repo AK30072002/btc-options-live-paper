@@ -28,6 +28,7 @@ from btcopt.market import Depth, Trade
 from btcopt.walls import Ladder
 
 WARM = 600.0                                     # seconds before anything counts as unusual
+LATE = {"bybit": 3.0, "delta": 12.0}             # seconds; Delta's list of trades is usually 2 to 4 seconds late, and at times 13
 BPS = (2, 5, 10, 25)                             # distances from the price, in hundredths of a percent
 VENUES = ("delta", "binance", "bybit", "okx", "deribit", "coinbase", "kraken", "paxg", "slvon", "binancef")
 COLS = ["ts", "mid", "spread", "delta_mid", *(f"{v}_{s}{b}" for v in ("fast", "delta") for b in BPS for s in ("bid", "ask")), "bought", "sold", "orders", "largest", "cvd", "refilled_bid", "refilled_ask"]
@@ -416,7 +417,7 @@ class Market:
                 w.gone = 0.0
             elif not w.gone:
                 w.gone, w.lost = now, w.peak - w.size
-            if w.gone and now - w.gone >= 3:                                     # trades may arrive a little after the change of the book
+            if w.gone and now - w.gone >= LATE[v]:                               # trades may arrive after the change of the book
                 self.walls[v].remove(w)
                 if w.met and w.hit >= 0.5 * w.lost and w.lasted:
                     self.say("eaten", -side, mid, w.hit * mid, venue=v, detail=f"{'buy' if side > 0 else 'sell'} wall at {w.low:,.{self.digits}f} traded away")

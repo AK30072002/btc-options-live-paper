@@ -58,7 +58,7 @@ def write(folder: Path) -> None:
                 grid(["What the seconds before looked like", "Times", "Went on", "Without it", "Went on", "So far"], rows) if rows else ""]
     out += ["## How fast the data is", "", "The time between the exchange's own clock and the arrival here, on a computer in the USA. The arrival is noted in nanoseconds. A few milliseconds of this can be a difference between the clocks.", ""]
     rows = [[n, x["unit"], f"{x['half']:,.1f}", f"{x['most']:,.1f}"] for n, x in sorted(line["speed"].items(), key=lambda x: (x[0].split()[0], x[1]["half"]))]
-    out += [grid(["Line", "The exchange's clock shows", "Usual delay, milliseconds", "Slowest tenth, milliseconds"], rows, 2), "Delta sends its trades only as a list that has to be asked for, about every 1.5 seconds.", ""]
+    out += [grid(["Line", "The exchange's clock shows", "Usual delay, milliseconds", "Slowest tenth, milliseconds"], rows, 2), "Delta sends its trades only as a list that has to be asked for, so they come seconds late. Its order book comes at once.", ""]
     last = [r for r in rs if r["kind"] != "edge"][-20:][::-1]
     if last:
         out += ["## The latest signs", "", grid(["Time", "Market", "Sign", "Price", "What was seen"], [[ist(r["at"], "%d %b %H:%M:%S"), ASSETS[r["market"]].name, SAYS[r["kind"]][0], f"{r['price']:,.{ASSETS[r['market']].digits}f}", r["detail"] + (f", ${r['dollars']:,.0f}" if r["dollars"] else "")] for r in last], 5)]
