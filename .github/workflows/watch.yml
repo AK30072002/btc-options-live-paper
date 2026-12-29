@@ -3,8 +3,6 @@
 name: Watcher
 
 on:
-  schedule:                 # only a safety net: GitHub's timer can be late or skip a turn. Normally each part starts the next one
-    - cron: "7 */2 * * *"
   workflow_dispatch:
 
 permissions: {}
@@ -52,5 +50,7 @@ jobs:
           WENT: ${{ needs.notes.result }}
         run: |
           [ "$WENT" = success ] || sleep 300
+          others=$(curl -sf -H "Authorization: Bearer $TOKEN" "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/workflows/watch.yml/runs?per_page=20" | jq --argjson me "$GITHUB_RUN_ID" '[.workflow_runs[] | select(.id != $me and .status != "completed")] | length')
+          [ "${others:-0}" = 0 ] || { echo "The next part is already waiting."; exit 0; }
           curl -sSf --retry 5 --retry-all-errors -X POST -H "Authorization: Bearer $TOKEN" -H "Accept: application/vnd.github+json" \
             "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/workflows/watch.yml/dispatches" -d '{"ref":"main"}'
