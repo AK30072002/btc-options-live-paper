@@ -1,0 +1,252 @@
+{
+ "at": 1798921673.450389,
+ "began": 1798908171.3095338,
+ "faults": 0,
+ "speed": {
+  "BTC bybit book price": {
+   "unit": "milliseconds",
+   "half": 49.79,
+   "most": 50.36,
+   "n": 2000
+  },
+  "BTC bybit book fast": {
+   "unit": "milliseconds",
+   "half": 49.88,
+   "most": 50.27,
+   "n": 2000
+  },
+  "BTC bybit trades": {
+   "unit": "milliseconds",
+   "half": 50.55,
+   "most": 55.42,
+   "n": 2000
+  },
+  "BTC bybit book": {
+   "unit": "milliseconds",
+   "half": 50.62,
+   "most": 51.58,
+   "n": 2000
+  },
+  "BTC okx trades": {
+   "unit": "milliseconds",
+   "half": 56.06,
+   "most": 64.15,
+   "n": 2000
+  },
+  "BTC coinbase trades": {
+   "unit": "microseconds",
+   "half": 44.77,
+   "most": 58.35,
+   "n": 2000
+  },
+  "BTC delta book": {
+   "unit": "microseconds",
+   "half": 56.01,
+   "most": 58.89,
+   "n": 2000
+  },
+  "BTC binance trades": {
+   "unit": "microseconds",
+   "half": 52.8,
+   "most": 58.34,
+   "n": 2000
+  },
+  "BTC deribit trades": {
+   "unit": "milliseconds",
+   "half": 261.17,
+   "most": 382.76,
+   "n": 2000
+  },
+  "BTC delta trades": {
+   "unit": "milliseconds",
+   "half": 3303.34,
+   "most": 23459.69,
+   "n": 2000
+  },
+  "BTC kraken trades": {
+   "unit": "microseconds",
+   "half": 90.17,
+   "most": 216.07,
+   "n": 2000
+  },
+  "GOLD bybit book": {
+   "unit": "milliseconds",
+   "half": 100.56,
+   "most": 208.96,
+   "n": 2000
+  },
+  "GOLD bybit book fast": {
+   "unit": "milliseconds",
+   "half": 59.16,
+   "most": 67.42,
+   "n": 2000
+  },
+  "GOLD bybit book price": {
+   "unit": "milliseconds",
+   "half": 55.38,
+   "most": 59.67,
+   "n": 2000
+  },
+  "GOLD delta book": {
+   "unit": "microseconds",
+   "half": 53.23,
+   "most": 55.61,
+   "n": 2000
+  },
+  "GOLD delta trades": {
+   "unit": "milliseconds",
+   "half": 2184.77,
+   "most": 52884.09,
+   "n": 2000
+  },
+  "GOLD bybit trades": {
+   "unit": "milliseconds",
+   "half": 53.81,
+   "most": 54.57,
+   "n": 2000
+  },
+  "GOLD okx trades": {
+   "unit": "milliseconds",
+   "half": 71.82,
+   "most": 74.18,
+   "n": 2000
+  },
+  "GOLD kraken trades": {
+   "unit": "microseconds",
+   "half": 82.17,
+   "most": 240.33,
+   "n": 411
+  },
+  "GOLD binance trades": {
+   "unit": "microseconds",
+   "half": 50.94,
+   "most": 53.05,
+   "n": 2000
+  },
+  "GOLD coinbase trades": {
+   "unit": "microseconds",
+   "half": 42.35,
+   "most": 54.91,
+   "n": 223
+  },
+  "GOLD deribit trades": {
+   "unit": "milliseconds",
+   "half": 277.69,
+   "most": 375.15,
+   "n": 357
+  },
+  "SILVER bybit book": {
+   "unit": "milliseconds",
+   "half": 135.65,
+   "most": 226.56,
+   "n": 2000
+  },
+  "SILVER bybit book fast": {
+   "unit": "milliseconds",
+   "half": 57.93,
+   "most": 66.93,
+   "n": 2000
+  },
+  "SILVER bybit book price": {
+   "unit": "milliseconds",
+   "half": 54.5,
+   "most": 60.09,
+   "n": 2000
+  },
+  "SILVER delta book": {
+   "unit": "microseconds",
+   "half": 47.56,
+   "most": 50.52,
+   "n": 2000
+  },
+  "SILVER okx trades": {
+   "unit": "milliseconds",
+   "half": 63.9,
+   "most": 130.46,
+   "n": 1555
+  },
+  "SILVER bybit trades": {
+   "unit": "milliseconds",
+   "half": 50.1,
+   "most": 57.76,
+   "n": 2000
+  },
+  "SILVER delta trades": {
+   "unit": "milliseconds",
+   "half": 1905.49,
+   "most": 2821.25,
+   "n": 111
+  },
+  "SILVER deribit trades": {
+   "unit": "milliseconds",
+   "half": 265.41,
+   "most": 417.87,
+   "n": 82
+  }
+ },
+ "state": {
+  "BTCUSD trades": "connected",
+  "SILVERUSD trades": "connected",
+  "XAUTUSD trades": "connected",
+  "GOLD bybit book": "connected",
+  "BTC bybit": "connected",
+  "SILVER bybit book": "connected",
+  "GOLD bybit fast": "connected",
+  "SILVER bybit": "connected",
+  "GOLD bybit": "connected",
+  "BTC coinbase": "connected",
+  "BTC bybit top": "connected",
+  "SILVER bybit fast": "connected",
+  "SILVER bybit top": "connected",
+  "GOLD binance": "connected",
+  "BTC binance": "connected",
+  "BTC bybit fast": "connected",
+  "BTC bybit book": "connected",
+  "BTC okx": "connected",
+  "BTC delta book": "connected",
+  "GOLD bybit top": "connected",
+  "GOLD coinbase": "connected",
+  "SILVER okx": "connected",
+  "BTC deribit": "connected",
+  "GOLD okx": "connected",
+  "SILVER delta book": "connected",
+  "GOLD delta book": "connected",
+  "GOLD kraken": "connected",
+  "BTC kraken": "connected",
+  "GOLD deribit": "connected",
+  "SILVER deribit": "connected"
+ },
+ "count": {
+  "GOLD bybit book": 53064,
+  "SILVER bybit book": 25071,
+  "GOLD bybit fast": 129399,
+  "SILVER bybit fast": 39629,
+  "BTC bybit top": 479342,
+  "BTC bybit fast": 557352,
+  "BTC bybit": 417004,
+  "BTC bybit book": 67509,
+  "SILVER bybit top": 27472,
+  "GOLD bybit top": 32957,
+  "BTC okx": 307614,
+  "SILVER delta book": 9106,
+  "BTC coinbase": 145427,
+  "BTC delta book": 95983,
+  "GOLD delta book": 12775,
+  "BTC binance": 180123,
+  "BTC deribit": 101124,
+  "GOLD bybit": 14014,
+  "BTC kraken": 22543,
+  "GOLD okx": 9559,
+  "SILVER okx": 1555,
+  "GOLD kraken": 411,
+  "SILVER bybit": 2713,
+  "GOLD binance": 3848,
+  "GOLD coinbase": 223,
+  "GOLD deribit": 357,
+  "SILVER deribit": 82
+ },
+ "drops": {
+  "SILVER deribit": 5,
+  "GOLD deribit": 1
+ }
+}
